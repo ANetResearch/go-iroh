@@ -53,7 +53,8 @@ type Endpoint struct {
 	quicConf     *quic.Config
 	keyLogWriter io.Writer
 	keyExchange  KeyExchangePolicy
-	sessionCache *SessionCache
+	sessionCache *SessionCache // nil with WithoutSessionResumption
+	noResumption bool
 	disableIP    bool
 	relayFirst   bool
 	verifySource func(net.Addr) bool
@@ -145,6 +146,7 @@ type config struct {
 	hooks            []EndpointHooks
 	custom           []CustomTransport
 	proxy            func(*url.URL) (*url.URL, error)
+	noResumption     bool
 }
 
 // Option configures an [Endpoint] at [Bind] time.
@@ -483,6 +485,21 @@ func withLocalInterfaceAddrs(fn func() []netip.Addr) Option {
 	}
 }
 
+// WithoutSessionResumption turns off TLS session resumption and 0-RTT on both
+// sides of every connection of the endpoint. As a server it issues no session
+// tickets and refuses 0-RTT early data; as a client it keeps no session cache,
+// so every dial is a full handshake and no stream data travels as 0-RTT.
+//
+// 0-RTT data can be replayed by an on-path observer. Without resumption, a
+// repeated dial costs one round trip more before its first stream: the stream
+// that would have travelled as 0-RTT waits for the handshake instead.
+func WithoutSessionResumption() Option {
+	return func(c *config) error {
+		c.noResumption = true
+		return nil
+	}
+}
+
 // WithKeyLogWriter writes TLS traffic secrets for direct peer QUIC handshakes
 // in NSS SSLKEYLOGFILE format. It is for debugging only; writing these secrets
 // compromises connection confidentiality.
@@ -662,7 +679,7 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 		// session. Allow0RTT is ignored for dialed connections, so sharing this
 		// config with Connect is safe. Mirrors the Rust server enabling early
 		// data with max_early_data_size = u32::MAX (iroh/src/tls.rs:118).
-		Allow0RTT: true,
+		Allow0RTT: !c.noResumption,
 		// Remember the server's NEW_TOKEN frames so a resuming dial can present a
 		// validation token. Without it the server cannot validate the client's
 		// address ahead of the handshake and rejects 0-RTT. Tokens are keyed by
@@ -732,7 +749,7 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 		quicConf:     quicConf,
 		keyLogWriter: c.keyLogWriter,
 		keyExchange:  c.keyExchange,
-		sessionCache: NewSessionCache(),
+		noResumption: c.noResumption,
 		// A nil udp means there is no IP transport (relay-only bind, or the js
 		// build where bindPacketConn never returns a socket), so IP addresses
 		// must not be advertised regardless of the requested disableIP.
@@ -750,6 +767,9 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 		acceptReady:         make(chan struct{}, 1),
 		admissions:          admissions{max: maxAdmitting},
 		stableIDs:           make(map[*quic.Conn]uint64),
+	}
+	if !c.noResumption {
+		ep.sessionCache = NewSessionCache()
 	}
 	if ep.localInterfaceAddrs == nil {
 		ep.localInterfaceAddrs = hostInterfaceAddrs
@@ -878,6 +898,7 @@ func (e *Endpoint) startListener() error {
 		return err
 	}
 	serverTLS.KeyLogWriter = e.keyLogWriter
+	serverTLS.SessionTicketsDisabled = e.noResumption
 	ln, err := e.transport.ListenEarly(serverTLS, e.quicConf)
 	if err != nil {
 		return fmt.Errorf("iroh: listen: %w", err)
@@ -1613,7 +1634,11 @@ func (e *Endpoint) connectEarly(ctx context.Context, addr netaddr.EndpointAddr, 
 		return nil, ErrNoAddress
 	}
 
-	clientTLS, err := clientTLSConfigWithCurves(e.secretKey, addr.ID, []string{alpn}, e.sessionCache, e.keyExchange.curves())
+	var cache itls.ClientSessionCache // a nil *SessionCache must stay a nil interface
+	if e.sessionCache != nil {
+		cache = e.sessionCache
+	}
+	clientTLS, err := clientTLSConfigWithCurves(e.secretKey, addr.ID, []string{alpn}, cache, e.keyExchange.curves())
 	if err != nil {
 		return nil, err
 	}

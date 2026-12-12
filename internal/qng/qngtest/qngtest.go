@@ -1,0 +1,253 @@
+// Package qngtest reads QUIC packets the way an on-path observer can: it
+// classifies the packets of a captured UDP datagram by their header and opens
+// Initial packets, whose keys derive from the client's first destination
+// connection ID (RFC 9001, section 5.2). It is test support for the iroh
+// package; production code does not import it.
+package qngtest
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+
+	"github.com/tmc/go-iroh/internal/qng/internal/handshake"
+	"github.com/tmc/go-iroh/internal/qng/internal/protocol"
+	"github.com/tmc/go-iroh/internal/qng/internal/wire"
+)
+
+// Packet types reported by [Packets].
+const (
+	TypeInitial   = "initial"
+	Type0RTT      = "0rtt"
+	TypeHandshake = "handshake"
+	TypeRetry     = "retry"
+	Type1RTT      = "1rtt"
+	TypeOther     = "other"
+)
+
+// Packet is one QUIC packet of a datagram.
+type Packet struct {
+	// Type is one of the Type constants.
+	Type string
+	// DCID is the destination connection ID of a long-header packet.
+	DCID []byte
+	// Raw holds the packet's bytes, header protection still applied.
+	Raw []byte
+}
+
+// Packets splits a UDP datagram into its coalesced QUIC packets. A
+// short-header packet extends to the end of the datagram.
+func Packets(datagram []byte) []Packet {
+	var out []Packet
+	for rest := datagram; len(rest) > 0; {
+		if !wire.IsLongHeaderPacket(rest[0]) {
+			out = append(out, Packet{Type: Type1RTT, Raw: rest})
+			break
+		}
+		hdr, packet, next, err := wire.ParsePacket(rest)
+		if err != nil {
+			out = append(out, Packet{Type: TypeOther, Raw: rest})
+			break
+		}
+		p := Packet{DCID: hdr.DestConnectionID.Bytes(), Raw: packet}
+		switch hdr.Type {
+		case protocol.PacketTypeInitial:
+			p.Type = TypeInitial
+		case protocol.PacketType0RTT:
+			p.Type = Type0RTT
+		case protocol.PacketTypeHandshake:
+			p.Type = TypeHandshake
+		case protocol.PacketTypeRetry:
+			p.Type = TypeRetry
+		default:
+			p.Type = TypeOther
+		}
+		out = append(out, p)
+		rest = next
+	}
+	return out
+}
+
+// Opened is the content of an opened Initial packet.
+type Opened struct {
+	// FrameTypes lists the frame types in packet order, as Go type names
+	// without the package ("CryptoFrame", "AckFrame", "ConnectionCloseFrame").
+	FrameTypes []string
+	// Crypto holds the CRYPTO frames' data keyed by stream offset.
+	Crypto map[uint64][]byte
+	// CloseCode is the error code of a CONNECTION_CLOSE frame, if HasClose.
+	CloseCode uint64
+	// HasClose reports whether the packet carried a CONNECTION_CLOSE frame.
+	HasClose bool
+}
+
+// OpenInitial decrypts an Initial packet. odcid is the destination connection
+// ID of the client's first Initial; fromServer selects the server's keys.
+func OpenInitial(p Packet, odcid []byte, fromServer bool) (Opened, error) {
+	if p.Type != TypeInitial {
+		return Opened{}, fmt.Errorf("qngtest: not an Initial packet: %s", p.Type)
+	}
+	pers := protocol.PerspectiveServer // opens what the client sent
+	if fromServer {
+		pers = protocol.PerspectiveClient
+	}
+	_, opener := handshake.NewInitialAEAD(protocol.ParseConnectionID(odcid), pers, protocol.Version1)
+
+	raw := append([]byte(nil), p.Raw...)
+	hdr, _, _, err := wire.ParsePacket(raw)
+	if err != nil {
+		return Opened{}, err
+	}
+	pnOffset := int(hdr.ParsedLen())
+	if len(raw) < pnOffset+4+16 {
+		return Opened{}, errors.New("qngtest: packet too short for a header-protection sample")
+	}
+	sample := raw[pnOffset+4 : pnOffset+4+16]
+	opener.DecryptHeader(sample, &raw[0], raw[pnOffset:pnOffset+4])
+	pnLen := int(raw[0]&0x03) + 1
+	var pn protocol.PacketNumber
+	for _, b := range raw[pnOffset : pnOffset+pnLen] {
+		pn = pn<<8 | protocol.PacketNumber(b)
+	}
+	payload, err := opener.Open(nil, raw[pnOffset+pnLen:], protocol.PathIDZero, pn, raw[:pnOffset+pnLen])
+	if err != nil {
+		return Opened{}, fmt.Errorf("qngtest: open Initial: %w", err)
+	}
+	return parseFrames(payload)
+}
+
+func parseFrames(b []byte) (Opened, error) {
+	out := Opened{Crypto: make(map[uint64][]byte)}
+	parser := wire.NewFrameParser(false, false, false, false)
+	for len(b) > 0 {
+		if b[0] == 0 { // PADDING
+			b = b[1:]
+			continue
+		}
+		ft, n, err := parser.ParseType(b, protocol.EncryptionInitial)
+		if err != nil {
+			return out, err
+		}
+		b = b[n:]
+		var frame wire.Frame
+		switch {
+		case ft.IsAckFrameType():
+			frame, n, err = parser.ParseAckFrame(ft, b, protocol.EncryptionInitial, protocol.Version1)
+		default:
+			frame, n, err = parser.ParseLessCommonFrame(ft, b, protocol.Version1)
+		}
+		if err != nil {
+			return out, err
+		}
+		b = b[n:]
+		name := fmt.Sprintf("%T", frame)
+		if i := lastDot(name); i >= 0 {
+			name = name[i+1:]
+		}
+		out.FrameTypes = append(out.FrameTypes, name)
+		switch f := frame.(type) {
+		case *wire.CryptoFrame:
+			out.Crypto[uint64(f.Offset)] = append([]byte(nil), f.Data...)
+		case *wire.ConnectionCloseFrame:
+			out.HasClose = true
+			out.CloseCode = f.ErrorCode
+		}
+	}
+	return out, nil
+}
+
+func lastDot(s string) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == '.' {
+			return i
+		}
+	}
+	return -1
+}
+
+// CryptoStream reassembles CRYPTO frame data from several opened packets into
+// the contiguous stream starting at offset 0.
+func CryptoStream(opened ...Opened) []byte {
+	chunks := make(map[uint64][]byte)
+	for _, o := range opened {
+		for off, data := range o.Crypto {
+			chunks[off] = data
+		}
+	}
+	offsets := make([]uint64, 0, len(chunks))
+	for off := range chunks {
+		offsets = append(offsets, off)
+	}
+	sort.Slice(offsets, func(i, j int) bool { return offsets[i] < offsets[j] })
+	var stream []byte
+	for _, off := range offsets {
+		data := chunks[off]
+		end := off + uint64(len(data))
+		if off > uint64(len(stream)) || end <= uint64(len(stream)) {
+			continue
+		}
+		stream = append(stream, data[uint64(len(stream))-off:]...)
+	}
+	return stream
+}
+
+// ServerName returns the server_name extension of a TLS ClientHello message
+// (handshake header included), and whether one was present.
+func ServerName(clientHello []byte) (string, bool) {
+	ext, ok := clientHelloExtension(clientHello, 0)
+	if !ok || len(ext) < 5 {
+		return "", false
+	}
+	// server_name_list: u16 length, then {u8 type, u16 length, name}.
+	n := int(ext[3])<<8 | int(ext[4])
+	if ext[2] != 0 || len(ext) < 5+n {
+		return "", false
+	}
+	return string(ext[5 : 5+n]), true
+}
+
+// KeyShareExtension returns the extension_data of the key_share extension of a
+// TLS ClientHello message, and whether one was present.
+func KeyShareExtension(clientHello []byte) ([]byte, bool) {
+	return clientHelloExtension(clientHello, 51)
+}
+
+func clientHelloExtension(m []byte, want uint16) ([]byte, bool) {
+	if len(m) < 4 || m[0] != 1 {
+		return nil, false
+	}
+	b := m[4:]
+	skip := func(n int) bool {
+		if len(b) < n {
+			return false
+		}
+		b = b[n:]
+		return true
+	}
+	vec := func(lenBytes int) bool {
+		if len(b) < lenBytes {
+			return false
+		}
+		n := 0
+		for i := range lenBytes {
+			n = n<<8 | int(b[i])
+		}
+		return skip(lenBytes + n)
+	}
+	if !skip(2+32) || !vec(1) || !vec(2) || !vec(1) || len(b) < 2 {
+		return nil, false
+	}
+	exts := b[2:]
+	for len(exts) >= 4 {
+		typ := uint16(exts[0])<<8 | uint16(exts[1])
+		n := int(exts[2])<<8 | int(exts[3])
+		if len(exts) < 4+n {
+			return nil, false
+		}
+		if typ == want {
+			return exts[4 : 4+n], true
+		}
+		exts = exts[4+n:]
+	}
+	return nil, false
+}
