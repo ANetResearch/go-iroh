@@ -238,6 +238,12 @@ type Conn struct {
 	// emitted frame, mirroring next_observed_addr_seq_no (mod.rs:238,6196-6197).
 	// Run goroutine only.
 	nextObservedAddrSeqNo uint64
+	// observedAddrsReported holds the peer source addresses this endpoint has
+	// already reported in an OBSERVED_ADDRESS frame, so that a report is sent
+	// once per distinct address instead of once per received packet (see
+	// maybeQueueObservedAddr). Bounded by maxObservedAddrsReported. Run
+	// goroutine only.
+	observedAddrsReported map[netip.AddrPort]struct{}
 	// observedAddr holds the most recent reflexive address the peer reported to
 	// us via OBSERVED_ADDRESS, kept under observedAddrMu so a QAD client
 	// (netreport) can read it from another goroutine. observedAddrSeqNo records
@@ -3534,12 +3540,28 @@ func (c *Conn) handleObservedAddrFrame(frame *wire.ObservedAddrFrame) error {
 	return nil
 }
 
+// maxObservedAddrsReported bounds Conn.observedAddrsReported. A connection
+// sees one source address per path and a new one only after a NAT rebinding or
+// a migration, so the bound is reached only by a peer that keeps changing its
+// address; the set is then cleared, which costs at most one further report per
+// address.
+const maxObservedAddrsReported = 8
+
 // maybeQueueObservedAddr queues an OBSERVED_ADDRESS frame reporting remote (the
 // source address of a packet just received from the peer) when address
-// discovery permits this endpoint to report. The sequence number increments per
-// emitted frame, mirroring the send-side logic (mod.rs:6189-6198). remote must
-// be a *net.UDPAddr; any other address type (e.g. a relay's virtual address) is
+// discovery permits this endpoint to report and remote has not been reported
+// on this connection before. The sequence number increments per emitted frame,
+// mirroring the send-side logic (mod.rs:6189-6198). remote must be a
+// *net.UDPAddr; any other address type (e.g. a relay's virtual address) is
 // skipped, as only UDP source addresses are meaningful reflexive addresses.
+//
+// One report per distinct address matches noq, which reports when address
+// discovery is negotiated, on a new path and on migration, not per packet
+// (mod.rs:1013,5856,6819). Reporting per packet would make every
+// acknowledgement of a report elicit the next one: OBSERVED_ADDRESS is
+// ack-eliciting, so an otherwise idle connection would exchange packets
+// without end (about 40 per second each way at the default ACK delay). A
+// lost report is retransmitted like any other control frame.
 // Run goroutine only.
 func (c *Conn) maybeQueueObservedAddr(remote net.Addr) {
 	if !c.reportsObservedAddr() {
@@ -3553,9 +3575,19 @@ func (c *Conn) maybeQueueObservedAddr(remote net.Addr) {
 	if !ap.IsValid() {
 		return
 	}
+	ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	if _, done := c.observedAddrsReported[ap]; done {
+		return
+	}
+	if c.observedAddrsReported == nil {
+		c.observedAddrsReported = make(map[netip.AddrPort]struct{}, 1)
+	} else if len(c.observedAddrsReported) >= maxObservedAddrsReported {
+		clear(c.observedAddrsReported)
+	}
+	c.observedAddrsReported[ap] = struct{}{}
 	c.queueControlFrame(&wire.ObservedAddrFrame{
 		SeqNo: c.nextObservedAddrSeqNo,
-		Addr:  ap.Addr().Unmap(),
+		Addr:  ap.Addr(),
 		Port:  ap.Port(),
 	})
 	c.nextObservedAddrSeqNo++
