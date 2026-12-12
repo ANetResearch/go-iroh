@@ -704,6 +704,9 @@ func TestOversizedPacketDroppedWithoutDisconnectingReceiver(t *testing.T) {
 	// sender EndpointID and ECN byte are added.
 	src := &session{id: idA}
 	srv.register(src) // traffic controls apply to registered sessions
+	// B has answered A, so that the unsolicited-traffic limit, which counts
+	// this payload as 44 datagrams, does not drop the frame first.
+	srv.lookup(idB).state.noteAnswered(idA)
 	srv.handleClientMsg(src, relayproto.ClientToRelayMsg{
 		Type:          relayproto.FrameClientToRelayDatagram,
 		DstEndpointID: idB,

@@ -20,7 +20,7 @@ import (
 func TestUnsolicitedAfterDestinationReconnects(t *testing.T) {
 	srv, src, dst := unsolicitedPair(t, WithUnsolicitedLimit(2, time.Hour))
 	now := time.Now()
-	dst.state.noteAnswered(src.id, now)
+	dst.state.noteAnswered(src.id)
 	for i := range 10 {
 		if !srv.admitUnsolicited(src, dst, 1, now) {
 			t.Fatalf("solicited datagram %d refused", i)
@@ -35,15 +35,21 @@ func TestUnsolicitedAfterDestinationReconnects(t *testing.T) {
 			t.Fatalf("datagram %d to the reconnected destination refused", i)
 		}
 	}
-	// dst stays away longer than stateRetention: a later session starts
-	// afresh, and src's cached solicitation no longer applies.
+	// dst stays away longer than the retention (here the one-hour window):
+	// a later session starts afresh, and src's cached solicitation no longer
+	// applies.
 	srv.unregister(dst2)
 	srv.mu.Lock()
-	srv.maybeSweepLocked(time.Now().Add(stateRetention))
+	srv.sweepLocked(time.Now().Add(time.Hour - time.Second))
+	_, early := srv.states[dst.id]
+	srv.sweepLocked(time.Now().Add(time.Hour))
 	_, kept := srv.states[dst.id]
 	srv.mu.Unlock()
+	if !early {
+		t.Fatal("state dropped before a window longer than stateRetention ended")
+	}
 	if kept {
-		t.Fatal("state retained past stateRetention")
+		t.Fatal("state retained past its retention")
 	}
 	dst3 := &session{id: dst.id, send: make(chan *[]byte, 16), maxQueuedBytes: 1 << 20}
 	srv.register(dst3)
@@ -70,14 +76,20 @@ func TestUnsolicitedSurvivesSentToReset(t *testing.T) {
 		})
 	}
 	// dst answers src, then addresses maxSentTo other peers, each of which
-	// has written to dst first, which clears dst's sentTo table.
+	// has written to dst first, which clears dst's sentTo table. dst keeps
+	// answering src meanwhile, as an endpoint with a connection to it does;
+	// src's own record of answering dst lets those answers through.
+	src.state.noteAnswered(dst.id)
 	send(dst, src.id)
-	for range maxSentTo {
+	for i := range maxSentTo {
 		k, _ := key.GenerateSecretKey()
 		other := &session{id: k.Public().EndpointID(), send: make(chan *[]byte, 4), maxQueuedBytes: 1 << 20}
 		srv.register(other)
-		other.state.noteAnswered(dst.id, time.Now())
+		other.state.noteAnswered(dst.id)
 		send(dst, other.id)
+		if i%64 == 0 {
+			send(dst, src.id)
+		}
 	}
 	if dst.sentTo[src.id] {
 		t.Fatal("test setup: sentTo was not reset")
@@ -160,34 +172,40 @@ func TestAnsweredSurvivesDestinationReconnectEndToEnd(t *testing.T) {
 }
 
 // TestAnsweredSetBounded checks the bound of the answered set and that a peer
-// answered recently survives an eviction.
+// answered regularly survives the evictions, however fast the answers come.
 func TestAnsweredSetBounded(t *testing.T) {
 	p := &peerState{gen: 1}
 	k, _ := key.GenerateSecretKey()
 	active := k.Public().EndpointID()
-	t0 := time.Unix(1_000_000, 0)
-	for i := range 3 * maxAnswered {
-		now := t0.Add(time.Duration(i) * answeredResolution / 10)
+	for i := range 4 * maxAnswered {
 		k, _ := key.GenerateSecretKey()
-		p.noteAnswered(k.Public().EndpointID(), now)
-		if i%100 == 0 {
-			p.noteAnswered(active, now)
+		p.noteAnswered(k.Public().EndpointID())
+		if i%answeredRefresh == 0 {
+			p.noteAnswered(active)
 		}
 		if n := len(p.answered); n > maxAnswered {
 			t.Fatalf("answered set has %d entries, want at most %d", n, maxAnswered)
 		}
 	}
 	if !p.hasAnswered(active) {
-		t.Fatal("a peer answered every 100 insertions was evicted")
+		t.Fatalf("a peer answered every %d insertions was evicted", answeredRefresh)
 	}
-	// Every answer within one resolution step: eviction still halves the set.
+	// An eviction halves the set exactly.
 	q := &peerState{gen: 2}
 	for range maxAnswered + 1 {
 		k, _ := key.GenerateSecretKey()
-		q.noteAnswered(k.Public().EndpointID(), t0)
+		q.noteAnswered(k.Public().EndpointID())
 	}
-	if n := len(q.answered); n > maxAnswered/2+1 {
-		t.Fatalf("answered set with equal times has %d entries after eviction, want at most %d", n, maxAnswered/2+1)
+	if n := len(q.answered); n != maxAnswered/2+1 {
+		t.Fatalf("answered set has %d entries after an eviction, want %d", n, maxAnswered/2+1)
+	}
+	// Repeated answers to one peer do not rewrite its entry each time.
+	tick := q.answerTick
+	for range 100 {
+		q.noteAnswered(active)
+	}
+	if q.answerTick != tick+1 {
+		t.Fatalf("100 answers to one peer took %d writes, want 1", q.answerTick-tick)
 	}
 }
 
@@ -204,11 +222,11 @@ func TestRetainedStatesExpire(t *testing.T) {
 	if _, ok := srv.retained[sess.id]; !ok {
 		t.Fatal("departed endpoint's state not retained")
 	}
-	srv.maybeSweepLocked(time.Now().Add(stateRetention / 2))
+	srv.sweepLocked(time.Now().Add(stateRetention / 2))
 	if _, ok := srv.states[sess.id]; !ok {
 		t.Fatal("state dropped before stateRetention")
 	}
-	srv.maybeSweepLocked(time.Now().Add(stateRetention))
+	srv.sweepLocked(time.Now().Add(stateRetention + time.Second))
 	if len(srv.states) != 0 || len(srv.retained) != 0 {
 		t.Fatalf("after stateRetention: %d states, %d retained; want none", len(srv.states), len(srv.retained))
 	}
@@ -224,7 +242,7 @@ func TestStateSharedDuringReplacement(t *testing.T) {
 	first := &session{id: id, replaced: make(chan []byte, 1)}
 	srv.register(first)
 	second := &session{id: id}
-	if old := srv.register(second); old != first {
+	if old, _ := srv.register(second); old != first {
 		t.Fatal("second session did not replace the first")
 	}
 	if first.state != second.state {

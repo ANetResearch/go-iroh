@@ -354,16 +354,16 @@ func TestUnsolicitedCountsBatchDatagrams(t *testing.T) {
 	srv, src, dst := unsolicitedPair(t)
 	// One batch frame of 40 datagrams exceeds the limit of 32 as a whole.
 	batch := relayproto.Datagrams{SegmentSize: 100, Contents: make([]byte, 40*100-50)}
-	if n := datagramCount(batch); n != 40 {
-		t.Fatalf("datagramCount = %d, want 40", n)
+	if n := unsolicitedCost(batch); n != 40 {
+		t.Fatalf("unsolicitedCost = %d, want 40", n)
 	}
 	srv.handleClientMsg(src, relayproto.ClientToRelayMsg{
 		Type:          relayproto.FrameClientToRelayDatagramBat,
 		DstEndpointID: dst.id,
 		Datagrams:     batch,
 	})
-	if got := srv.Snapshot()["datagrams_unsolicited_dropped"]; got != 40 {
-		t.Fatalf("datagrams_unsolicited_dropped = %d, want 40", got)
+	if got := srv.Snapshot()["datagrams_unsolicited_dropped"]; got != 1 {
+		t.Fatalf("datagrams_unsolicited_dropped = %d, want 1 (one frame)", got)
 	}
 	if len(dst.send) != 0 {
 		t.Fatal("over-limit batch was forwarded")
@@ -376,6 +376,50 @@ func TestUnsolicitedCountsBatchDatagrams(t *testing.T) {
 	})
 	if len(dst.send) != 1 {
 		t.Fatal("batch within the limit was not forwarded")
+	}
+}
+
+// TestUnsolicitedCountsBytes checks that the limit bounds bytes as well as
+// datagrams: a datagram counts once per 1,500 bytes or part thereof, so a
+// stranger cannot send 32 maximum-size datagrams.
+func TestUnsolicitedCountsBytes(t *testing.T) {
+	for _, tc := range []struct {
+		d    relayproto.Datagrams
+		want int
+	}{
+		{relayproto.Datagrams{Contents: make([]byte, 1)}, 1},
+		{relayproto.Datagrams{Contents: make([]byte, 1500)}, 1},
+		{relayproto.Datagrams{Contents: make([]byte, 1501)}, 2},
+		{relayproto.Datagrams{Contents: make([]byte, 64*1024)}, 44},
+		{relayproto.Datagrams{SegmentSize: 1200, Contents: make([]byte, 10*1200)}, 10},
+		{relayproto.Datagrams{SegmentSize: 65535, Contents: make([]byte, 64*1024)}, 44},
+		{relayproto.Datagrams{}, 1},
+	} {
+		if got := unsolicitedCost(tc.d); got != tc.want {
+			t.Errorf("unsolicitedCost(segment %d, %d bytes) = %d, want %d", tc.d.SegmentSize, len(tc.d.Contents), got, tc.want)
+		}
+	}
+
+	srv, src, dst := unsolicitedPair(t)
+	send := func(size int) {
+		srv.handleClientMsg(src, relayproto.ClientToRelayMsg{
+			Type:          relayproto.FrameClientToRelayDatagram,
+			DstEndpointID: dst.id,
+			Datagrams:     relayproto.Datagrams{Contents: make([]byte, size)},
+		})
+	}
+	send(relayproto.MaxPacketSize) // 44 units: more than the whole window
+	if len(dst.send) != 0 {
+		t.Fatal("unsolicited maximum-size datagram was forwarded")
+	}
+	for range DefaultUnsolicitedLimit + 1 {
+		send(unsolicitedUnit)
+	}
+	if got := len(dst.send); got != DefaultUnsolicitedLimit {
+		t.Fatalf("forwarded %d unsolicited 1,500-byte datagrams, want %d", got, DefaultUnsolicitedLimit)
+	}
+	if got := srv.Snapshot()["datagrams_unsolicited_dropped"]; got != 2 {
+		t.Fatalf("datagrams_unsolicited_dropped = %d, want 2 frames", got)
 	}
 }
 

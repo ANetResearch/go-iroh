@@ -10,12 +10,30 @@
 // ([WithUnsolicitedLimit]), each destination receives at most a set number of
 // bytes per second over all sources ([WithInboundRate]), and the number of
 // clients can be bounded ([WithMaxClients]). [Server.Disconnect] ends a
-// client's session, for a host that withdraws an endpoint's access.
+// client's sessions, for a host that withdraws an endpoint's access.
+//
+// # Memory
+//
+// An idle client costs the server about 72 KiB (measured with
+// internal/relayload at 10,000 clients). The traffic controls keep state per
+// endpoint, for at most 256 destinations it sends to unsolicited and 512 peers
+// it has answered, which matches a node's own bound of 256 connections. A
+// state filled to both bounds holds about 81 KiB of heap (TestPeerStateMemory),
+// so connected clients that all fill their tables add at most about 81 KiB
+// each; their send queues (up to 8 MiB each) bound more. A state outlives its
+// endpoint's last session by a minute, with its expired entries removed and
+// its tables shrunk to what remains. The states so retained hold at most
+// 2^20 table entries together (about 120 MiB) and number at most
+// max(4096, n) for a server bounded to n clients ([WithMaxClients]); past
+// either bound the state retained longest is dropped
+// (TestStateMemoryWorstCase). At 20,000 clients the worst case of all
+// traffic-control state is thus about 1.7 GiB.
 //
 // The Go API is not stable before v1 and may change in any v0 release.
 package relayserver
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -65,8 +83,8 @@ const (
 const (
 	// DefaultUnsolicitedLimit and DefaultUnsolicitedWindow bound unsolicited
 	// traffic: until a destination has sent a datagram to a source, the
-	// source may send it at most DefaultUnsolicitedLimit datagrams per
-	// DefaultUnsolicitedWindow.
+	// source may send it at most DefaultUnsolicitedLimit datagrams of up to
+	// 1,500 bytes per DefaultUnsolicitedWindow.
 	DefaultUnsolicitedLimit  = 32
 	DefaultUnsolicitedWindow = 10 * time.Second
 	// DefaultInboundRate bounds the bytes per second the relay forwards to
@@ -85,32 +103,57 @@ const (
 const maxSentTo = 1024
 
 // Bounds of the per-endpoint state of the unsolicited-traffic limit
-// (peerState).
+// (peerState). They follow a node's own bound of at most 256 connections
+// (connectivity-v2 4.1.8): an endpoint has no use for more peers than that.
 const (
 	// maxUnsolicited bounds an endpoint's table of destinations it sends to
 	// unsolicited. Entries whose window has ended and entries that merely
 	// cache a solicitation are evicted when the table is full; if every entry
 	// is a live window, a datagram to yet another destination is dropped, so
 	// a source cannot reset its windows by cycling through more destinations
-	// than the table holds.
-	maxUnsolicited = 1024
+	// than the table holds. A full table is scanned for entries to evict at
+	// most once per unsolicitedScanDivisor-th of a window, and not again
+	// before its earliest window ends if the scan found none
+	// (peerState.noScanUntil).
+	maxUnsolicited = 256
+	// unsolicitedScanDivisor sets the least interval between two scans of
+	// a source's full table: the window divided by it, 312 ms at the
+	// default window. A source that frees one entry at a time, by getting
+	// a destination to answer it, therefore cannot make a scan follow every
+	// few datagrams.
+	unsolicitedScanDivisor = 32
 	// maxAnswered bounds an endpoint's set of peers it has sent to. Unlike
 	// sentTo it is never cleared: when it is full, the less recently
-	// answered half is evicted, so a peer the endpoint keeps answering stays
-	// in it.
-	maxAnswered = 4096
-	// answeredResolution is the resolution of the answer times kept in the
-	// set; an entry is rewritten at most this often.
-	answeredResolution = time.Second
+	// answered half is evicted, so the 256 peers the endpoint answered last
+	// stay in it.
+	maxAnswered = 512
+	// answeredRefresh is how much older than the newest entry, counted in
+	// writes to the set, an entry must be before an answer to its peer
+	// records the answer again. An entry is therefore rewritten at most once
+	// per answeredRefresh writes, and a peer the endpoint answers at least
+	// once per answeredRefresh writes is never older than 2*answeredRefresh
+	// = maxAnswered/2 writes, which keeps it in the newer half.
+	answeredRefresh = maxAnswered / 4
 	// stateRetention is how long an endpoint's state outlives its last
-	// session. A session of the same endpoint that starts within it takes the
-	// state over, so a reconnect neither resets the endpoint's windows as a
-	// source nor forgets whom it has answered as a destination. It is longer
-	// than any unsolicited window, so a source gains nothing by reconnecting.
+	// session, or the unsolicited window if that is longer. A session of the
+	// same endpoint that starts within it takes the state over, so a
+	// reconnect neither resets the endpoint's windows as a source nor
+	// forgets whom it has answered as a destination.
 	stateRetention = time.Minute
-	// maxRetained bounds the states kept for endpoints without a session.
-	// Past it, a departing endpoint's state is dropped at once.
-	maxRetained = 1 << 16
+	// minRetained is the least number of states kept for endpoints without a
+	// session; the bound is max(minRetained, the WithMaxClients bound). Past
+	// it, the state that has been retained longest is dropped.
+	minRetained = 4096
+	// maxRetainedEntries bounds the table entries (answered peers and live
+	// windows) of all retained states together, so that departed endpoints
+	// cannot hold more than about 120 MiB however full their tables were.
+	// Past it, the states retained longest are dropped.
+	maxRetainedEntries = 1 << 20
+	// unsolicitedUnit is the payload size counted as one datagram by the
+	// unsolicited-traffic limit: a QUIC packet is at most this large on
+	// common paths, and a larger datagram counts once per unit or part of
+	// one.
+	unsolicitedUnit = 1500
 )
 
 // Server is an iroh relay protocol HTTP handler.
@@ -130,20 +173,38 @@ type Server struct {
 	unsolicitedLimit     int
 	unsolicitedWindow    time.Duration
 	inboundRate          int64
+	// retention is max(stateRetention, unsolicitedWindow); maxRetained is
+	// max(minRetained, maxClients); retainedBudget is maxRetainedEntries. All
+	// are set once options have applied.
+	retention      time.Duration
+	maxRetained    int
+	retainedBudget int
 	// disconnectEpoch counts Disconnect calls. A handshake that saw a call
 	// between its access check and its registration checks access again, so
 	// a session cannot slip past a Disconnect issued while it was being set
 	// up.
 	disconnectEpoch atomic.Uint64
 	// states holds the traffic-control state of every endpoint with a
-	// session, and of endpoints whose last session ended less than
-	// stateRetention ago (retained, with the time it ended). Guarded by mu.
-	states    map[key.EndpointID]*peerState
-	retained  map[key.EndpointID]time.Time
-	lastSweep time.Time
+	// session, and of endpoints whose last session ended less than retention
+	// ago. The latter are also in retained, which points into retainedAge, a
+	// list of *retainedState ordered by the time the last session ended,
+	// oldest first. Guarded by mu.
+	states      map[key.EndpointID]*peerState
+	retained    map[key.EndpointID]*list.Element
+	retainedAge list.List
+	// retainedEntries is the sum of retainedState.entries.
+	retainedEntries int
 	// stateGen numbers peerStates (peerState.gen).
 	stateGen atomic.Uint64
 	metrics  relayMetrics
+}
+
+// retainedState records when the last session of an endpoint ended, and the
+// table entries its state holds once compacted (0 until then).
+type retainedState struct {
+	id      key.EndpointID
+	ended   time.Time
+	entries int
 }
 
 type relayMetrics struct {
@@ -184,22 +245,29 @@ func WithRelayURLs(urls ...netaddr.RelayURL) Option {
 }
 
 // WithMaxClients bounds the number of connected relay clients. Past it, new
-// relay connections are refused with HTTP 503 before the WebSocket upgrade.
-// n <= 0 (the default) means no bound.
+// relay connections are refused with HTTP 503 before the WebSocket upgrade,
+// and a handshake that completes while the bound has been reached in the
+// meantime is denied. A session that replaces another of the same endpoint
+// does not count twice. n <= 0 (the default) means no bound.
 func WithMaxClients(n int) Option {
 	return func(s *Server) { s.maxClients = n }
 }
 
 // WithUnsolicitedLimit sets the unsolicited-traffic limit: until destination D
 // has sent at least one datagram to source S, S may send D at most n datagrams
-// (counting each datagram of a batch) per window, and further datagrams are
-// dropped. Windows are fixed, starting at S's first unsolicited datagram to D.
+// per window, and further datagrams are dropped. Each datagram of a batch
+// counts, and a datagram larger than 1,500 bytes counts once per 1,500 bytes
+// or part thereof, so the limit also bounds the bytes a stranger can send:
+// 48,000 per window at the default. Windows are fixed, starting at S's first
+// unsolicited datagram to D, so up to 2n datagrams can pass in quick
+// succession across the end of one window and the start of the next.
 //
 // The state behind the limit belongs to the endpoints, not to their sessions:
 // a reconnect of S does not reset its windows, and D's record of whom it has
 // answered survives a reconnect of D and does not depend on the table of
 // peers that receive D's departure notice, which is cleared when full. Both
-// are kept for a minute after an endpoint's last session ends.
+// are kept for a minute, or for one window if that is longer, after an
+// endpoint's last session ends.
 //
 // The default is [DefaultUnsolicitedLimit] per [DefaultUnsolicitedWindow];
 // n <= 0 or window <= 0 disables the limit.
@@ -284,7 +352,7 @@ func NewWithOptions(opts ...Option) *Server {
 	s := &Server{
 		clients:              make(map[key.EndpointID]*session),
 		states:               make(map[key.EndpointID]*peerState),
-		retained:             make(map[key.EndpointID]time.Time),
+		retained:             make(map[key.EndpointID]*list.Element),
 		establishTimeout:     defaultEstablishTimeout,
 		captivePortalTimeout: defaultCaptivePortalTimeout,
 		writeTimeout:         defaultWriteTimeout,
@@ -299,6 +367,9 @@ func NewWithOptions(opts ...Option) *Server {
 	for _, o := range opts {
 		o(s)
 	}
+	s.retention = max(stateRetention, s.unsolicitedWindow)
+	s.maxRetained = max(minRetained, s.maxClients)
+	s.retainedBudget = maxRetainedEntries
 	return s
 }
 
@@ -307,13 +378,14 @@ func NewWithOptions(opts ...Option) *Server {
 //   - clients_accepted: sessions established.
 //   - clients_denied: handshakes refused by the access control.
 //   - clients_refused_full: connections refused by [WithMaxClients].
-//   - clients_disconnected: sessions ended by [Server.Disconnect].
+//   - clients_disconnected: sessions ended by [Server.Disconnect], replaced
+//     sessions included.
 //   - pings: pings answered.
 //   - datagrams_forwarded: datagram frames queued for their destination.
 //   - datagrams_dropped: datagram frames without a connected destination or
 //     dropped by a full destination queue.
-//   - datagrams_unsolicited_dropped: datagrams (each datagram of a batch
-//     counted) dropped by the unsolicited-traffic limit.
+//   - datagrams_unsolicited_dropped: datagram frames dropped by the
+//     unsolicited-traffic limit.
 //   - datagrams_inbound_dropped: datagram frames dropped by the
 //     per-destination inbound cap.
 func (s *Server) Snapshot() metrics.Snapshot {
@@ -337,10 +409,10 @@ func (s *Server) Clients() int {
 	return len(s.clients)
 }
 
-// Disconnect ends the session of endpoint id at once, if it is connected, and
-// reports whether it was. The client's WebSocket is closed without a close
-// handshake; the peers it sent to receive an endpoint-gone notice as on any
-// disconnect.
+// Disconnect ends every session of endpoint id at once, and reports whether
+// there was one: the current session and any session it replaced that is
+// still closing. The client's WebSocket is closed without a close handshake;
+// the peers it sent to receive an endpoint-gone notice as on any disconnect.
 //
 // Disconnect does not refuse the endpoint's next connection: the caller makes
 // the access control (see [WithAccessControl]) refuse id first and then calls
@@ -349,13 +421,19 @@ func (s *Server) Clients() int {
 // survives the pair of steps.
 func (s *Server) Disconnect(id key.EndpointID) bool {
 	s.disconnectEpoch.Add(1)
-	sess := s.lookup(id)
-	if sess == nil {
-		return false
+	var live []*session
+	s.mu.Lock()
+	if st := s.states[id]; st != nil {
+		for sess := range st.live {
+			live = append(live, sess)
+		}
 	}
-	sess.end()
-	s.metrics.clientsDisconnected.Add(1)
-	return true
+	s.mu.Unlock()
+	for _, sess := range live {
+		sess.end()
+	}
+	s.metrics.clientsDisconnected.Add(uint64(len(live)))
+	return len(live) > 0
 }
 
 // ServeHTTP handles relay WebSocket requests at /relay, net-report latency
@@ -446,18 +524,24 @@ type peerState struct {
 	gen uint64 // unique per peerState, never 0
 
 	mu sync.Mutex
-	// answered holds the peers this endpoint has sent a datagram to, with the
-	// time of the last one (Unix nanoseconds, rewritten at most every
-	// answeredResolution): as a destination, the sources it has answered.
+	// answered holds the peers this endpoint has sent a datagram to, with
+	// the value of answerTick when the answer was last recorded (see
+	// answeredRefresh): as a destination, the sources it has answered.
 	// Bounded by maxAnswered.
-	answered map[key.EndpointID]int64
+	answered   map[key.EndpointID]uint64
+	answerTick uint64
 	// out holds, per destination, this endpoint's state as a source under the
 	// limit. Bounded by maxUnsolicited.
 	out map[key.EndpointID]*unsolicitedState
+	// noScanUntil is when out may next be scanned for entries to evict, set
+	// by each scan (pruneOutLocked). While out is full before then, a new
+	// destination is refused without a scan.
+	noScanUntil time.Time
 
-	// sessions counts the registered sessions using this state. Guarded by
-	// Server.mu.
-	sessions int
+	// live holds the registered sessions using this state: the endpoint's
+	// current session and any session it replaced that has not ended yet.
+	// Guarded by Server.mu.
+	live map[*session]struct{}
 }
 
 // unsolicitedState is a source endpoint's state toward one destination.
@@ -560,7 +644,14 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 	if s.inboundRate > 0 {
 		sess.inbound = newRateLimiter(s.inboundRate, max(s.inboundRate/8, maxFrameSize))
 	}
-	if old := s.register(sess); old != nil {
+	old, ok := s.register(sess)
+	if !ok {
+		s.metrics.clientsRefusedFull.Add(1)
+		deny(authCtx, conn, "relay full")
+		authCancel()
+		return
+	}
+	if old != nil {
 		old.replace(relayproto.RelayToClientMsg{
 			Type:   relayproto.FrameStatus,
 			Status: relayproto.StatusSameEndpointIDConnected,
@@ -777,13 +868,13 @@ func (s *Server) handleClientMsg(src *session, msg relayproto.ClientToRelayMsg) 
 		}
 		// Drops by the traffic controls look to the sender exactly like a
 		// destination that is absent or slow: nothing is sent back.
-		if n := datagramCount(msg.Datagrams); !s.admitUnsolicited(src, dst, n, time.Now()) {
-			s.metrics.unsolicitedDropped.Add(uint64(n))
+		if !s.admitUnsolicited(src, dst, unsolicitedCost(msg.Datagrams), time.Now()) {
+			s.metrics.unsolicitedDropped.Add(1)
 			return
 		}
 		src.noteSentTo(msg.DstEndpointID)
 		if src.state != nil {
-			src.state.noteAnswered(dst.id, time.Now())
+			src.state.noteAnswered(dst.id)
 		}
 		out := relayproto.RelayToClientMsg{
 			Type:             relayproto.FrameRelayToClientDatagram,
@@ -807,13 +898,16 @@ func (s *Server) handleClientMsg(src *session, msg relayproto.ClientToRelayMsg) 
 	}
 }
 
-// datagramCount is the number of datagrams in d: one, or for a batch one per
-// segment.
-func datagramCount(d relayproto.Datagrams) int {
-	if d.SegmentSize == 0 || len(d.Contents) == 0 {
-		return 1
+// unsolicitedCost is what d counts against the unsolicited-traffic limit: the
+// number of datagrams in it (one, or for a batch one per segment), or the
+// number of unsolicitedUnit-sized pieces its payload fills, whichever is
+// larger.
+func unsolicitedCost(d relayproto.Datagrams) int {
+	n := 1
+	if d.SegmentSize > 0 && len(d.Contents) > 0 {
+		n = (len(d.Contents) + int(d.SegmentSize) - 1) / int(d.SegmentSize)
 	}
-	return (len(d.Contents) + int(d.SegmentSize) - 1) / int(d.SegmentSize)
+	return max(n, (len(d.Contents)+unsolicitedUnit-1)/unsolicitedUnit)
 }
 
 // admitUnsolicited applies the unsolicited-traffic limit to n datagrams from
@@ -842,8 +936,9 @@ func (s *Server) admitUnsolicited(src, dst *session, n int, now time.Time) bool 
 	defer ss.mu.Unlock()
 	st = ss.out[dst.id]
 	if answered {
-		// Remember it, so later datagrams skip dst's lock. A full table only
-		// costs the lookup again.
+		// Remember it, so later datagrams skip dst's lock. While the table
+		// is full the entry is not made, which costs the lookup in dst's
+		// state again but no scan of the table (noScanUntil).
 		if st == nil {
 			st = ss.newUnsolicitedLocked(dst.id, now, s.unsolicitedWindow)
 		}
@@ -870,17 +965,20 @@ func (s *Server) admitUnsolicited(src, dst *session, n int, now time.Time) bool 
 }
 
 // newUnsolicitedLocked returns a new entry for id in p's table of
-// destinations, or nil when the table is full of live windows. p.mu is held.
+// destinations, or nil when the table is full and no entry can be evicted now.
+// A full table is scanned for entries to evict at most once per
+// window/unsolicitedScanDivisor, and not again before its earliest window ends
+// if the scan found none, so a source that keeps its table full cannot make
+// its datagrams cost a scan each. p.mu is held.
 func (p *peerState) newUnsolicitedLocked(id key.EndpointID, now time.Time, window time.Duration) *unsolicitedState {
 	if p.out == nil {
 		p.out = make(map[key.EndpointID]*unsolicitedState)
 	}
 	if len(p.out) >= maxUnsolicited {
-		for k, st := range p.out {
-			if st.solicitedBy != 0 || now.Sub(st.windowStart) >= window {
-				delete(p.out, k)
-			}
+		if now.Before(p.noScanUntil) {
+			return nil
 		}
+		p.pruneOutLocked(now, window)
 		if len(p.out) >= maxUnsolicited {
 			return nil
 		}
@@ -888,6 +986,55 @@ func (p *peerState) newUnsolicitedLocked(id key.EndpointID, now time.Time, windo
 	st := &unsolicitedState{windowStart: now}
 	p.out[id] = st
 	return st
+}
+
+// pruneOutLocked deletes the entries of p.out that cache a solicitation or
+// whose window has ended, and sets p.noScanUntil: one scan interval from now,
+// or, if the table is still full, the end of its earliest window if that is
+// later. p.mu is held.
+func (p *peerState) pruneOutLocked(now time.Time, window time.Duration) {
+	var earliest time.Time
+	for k, st := range p.out {
+		if st.solicitedBy != 0 || now.Sub(st.windowStart) >= window {
+			delete(p.out, k)
+			continue
+		}
+		if end := st.windowStart.Add(window); earliest.IsZero() || end.Before(earliest) {
+			earliest = end
+		}
+	}
+	p.noScanUntil = now.Add(window / unsolicitedScanDivisor)
+	if len(p.out) >= maxUnsolicited && earliest.After(p.noScanUntil) {
+		p.noScanUntil = earliest
+	}
+}
+
+// compact prepares the state of an endpoint without a session for
+// retention: it keeps only the live windows of out and the answered set, in
+// tables allocated for what remains, and returns the number of entries kept.
+// A cached solicitation is found again in the destination's state, and a
+// window that has ended starts afresh either way, so compacting changes no
+// decision.
+func (p *peerState) compact(now time.Time, window time.Duration) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pruneOutLocked(now, window)
+	p.out = shrink(p.out)
+	p.answered = shrink(p.answered)
+	return len(p.out) + len(p.answered)
+}
+
+// shrink returns a copy of m in a table sized for its entries, or nil if m is
+// empty. Go maps do not release space when entries are deleted.
+func shrink[V any](m map[key.EndpointID]V) map[key.EndpointID]V {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[key.EndpointID]V, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 // hasAnswered reports whether the endpoint has sent a datagram to id.
@@ -899,44 +1046,35 @@ func (p *peerState) hasAnswered(id key.EndpointID) bool {
 }
 
 // noteAnswered records that the endpoint has sent a datagram to id.
-func (p *peerState) noteAnswered(id key.EndpointID, now time.Time) {
-	t := now.UnixNano()
+func (p *peerState) noteAnswered(id key.EndpointID) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	last, ok := p.answered[id]
-	if ok && t-last < int64(answeredResolution) {
+	if ok && p.answerTick-last < answeredRefresh {
 		return
 	}
 	if p.answered == nil {
-		p.answered = make(map[key.EndpointID]int64)
+		p.answered = make(map[key.EndpointID]uint64)
 	} else if !ok && len(p.answered) >= maxAnswered {
 		p.evictAnsweredLocked()
 	}
-	p.answered[id] = t
+	p.answerTick++
+	p.answered[id] = p.answerTick
 }
 
 // evictAnsweredLocked removes the less recently answered half of the full
-// answered set. Sorting once per maxAnswered/2 insertions keeps the cost per
-// insertion small. p.mu is held.
+// answered set. Every write takes a new tick, so the ticks are distinct and
+// the newer half is kept exactly. Sorting once per maxAnswered/2 insertions
+// keeps the cost per insertion small. p.mu is held.
 func (p *peerState) evictAnsweredLocked() {
-	times := make([]int64, 0, len(p.answered))
+	ticks := make([]uint64, 0, len(p.answered))
 	for _, t := range p.answered {
-		times = append(times, t)
+		ticks = append(ticks, t)
 	}
-	slices.Sort(times)
-	cutoff := times[len(times)/2]
+	slices.Sort(ticks)
+	cutoff := ticks[len(ticks)/2]
 	for id, t := range p.answered {
 		if t < cutoff {
-			delete(p.answered, id)
-		}
-	}
-	// Many equal times (answers within one resolution step) can leave the set
-	// full; then drop entries at the cutoff too until half is gone.
-	for id, t := range p.answered {
-		if len(p.answered) <= maxAnswered/2 {
-			break
-		}
-		if t == cutoff {
 			delete(p.answered, id)
 		}
 	}
@@ -952,69 +1090,120 @@ func (s *session) end() {
 	}
 }
 
-func (s *Server) register(sess *session) *session {
-	now := time.Now()
+// register makes sess the endpoint's current session and gives it the
+// endpoint's state. It returns the session sess replaces, if any. It refuses
+// sess (ok false) when it would be a new client beyond WithMaxClients.
+func (s *Server) register(sess *session) (old *session, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.maybeSweepLocked(now)
+	old = s.clients[sess.id]
+	if s.maxClients > 0 && old == nil && len(s.clients) >= s.maxClients {
+		return nil, false
+	}
+	s.sweepLocked(time.Now())
 	st := s.states[sess.id]
 	if st == nil {
 		st = &peerState{gen: s.stateGen.Add(1)}
 		s.states[sess.id] = st
 	}
-	delete(s.retained, sess.id)
-	st.sessions++
+	if e := s.retained[sess.id]; e != nil {
+		s.retainedAge.Remove(e)
+		delete(s.retained, sess.id)
+		s.retainedEntries -= e.Value.(*retainedState).entries
+	}
+	if st.live == nil {
+		st.live = make(map[*session]struct{}, 1)
+	}
+	st.live[sess] = struct{}{}
 	sess.state = st
-	old := s.clients[sess.id]
 	s.clients[sess.id] = sess
-	return old
+	return old, true
 }
 
 func (s *Server) unregister(sess *session) {
-	now := time.Now()
+	var (
+		retain *peerState
+		elem   *list.Element
+	)
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	now := time.Now()
 	if st := sess.state; st != nil && s.states[sess.id] == st {
-		st.sessions--
-		if st.sessions <= 0 {
-			s.maybeSweepLocked(now)
-			if len(s.retained) < maxRetained {
-				s.retained[sess.id] = now
-			} else {
-				delete(s.states, sess.id)
+		delete(st.live, sess)
+		if len(st.live) == 0 {
+			elem = s.retainLocked(sess.id, now)
+			retain = st
+		}
+	}
+	if s.clients[sess.id] == sess {
+		delete(s.clients, sess.id)
+		// Tell only the peers this session sent to, as iroh does. Telling
+		// every client would publish the endpoint id of everyone who ever
+		// disconnects to the whole relay population, and would turn one
+		// connect and disconnect into a write to every client.
+		for id := range sess.sentTo {
+			if peer := s.clients[id]; peer != nil {
+				peer.enqueue(relayproto.RelayToClientMsg{Type: relayproto.FrameEndpointGone, EndpointGone: sess.id})
 			}
 		}
 	}
-	if s.clients[sess.id] != sess {
+	s.mu.Unlock()
+	if retain == nil || elem == nil {
 		return
 	}
-	delete(s.clients, sess.id)
-	// Tell only the peers this session sent to, as iroh does. Telling every
-	// client would publish the endpoint id of everyone who ever disconnects to
-	// the whole relay population, and would turn one connect and disconnect
-	// into a write to every client.
-	for id := range sess.sentTo {
-		if peer := s.clients[id]; peer != nil {
-			peer.enqueue(relayproto.RelayToClientMsg{Type: relayproto.FrameEndpointGone, EndpointGone: sess.id})
-		}
+	// Compact outside s.mu, which is held on every datagram's lookup. A
+	// session that takes the state over in the meantime is not affected (see
+	// compact); it also takes the state out of retained, which the check
+	// below notices.
+	n := retain.compact(now, s.unsolicitedWindow)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.retained[sess.id] != elem {
+		return
+	}
+	elem.Value.(*retainedState).entries = n
+	s.retainedEntries += n
+	for s.retainedEntries > s.retainedBudget && s.retainedAge.Len() > 0 {
+		s.dropRetainedLocked(s.retainedAge.Front())
 	}
 }
 
-// maybeSweepLocked drops the retained states older than stateRetention, at
-// most once per quarter of it, and at most once per second while the retained
-// set is full. s.mu is held.
-func (s *Server) maybeSweepLocked(now time.Time) {
-	since := now.Sub(s.lastSweep)
-	if since < stateRetention/4 && (len(s.retained) < maxRetained || since < time.Second) {
-		return
+// retainLocked keeps the state of endpoint id, whose last session has just
+// ended, for s.retention, and returns its place in s.retainedAge, or nil if
+// the state is dropped at once. If s.maxRetained states are retained already,
+// the one retained longest is dropped. s.mu is held.
+func (s *Server) retainLocked(id key.EndpointID, now time.Time) *list.Element {
+	s.sweepLocked(now)
+	if s.maxRetained <= 0 {
+		delete(s.states, id)
+		return nil
 	}
-	s.lastSweep = now
-	for id, ended := range s.retained {
-		if now.Sub(ended) >= stateRetention {
-			delete(s.retained, id)
-			delete(s.states, id)
+	if len(s.retained) >= s.maxRetained {
+		s.dropRetainedLocked(s.retainedAge.Front())
+	}
+	e := s.retainedAge.PushBack(&retainedState{id: id, ended: now})
+	s.retained[id] = e
+	return e
+}
+
+// sweepLocked drops the retained states older than s.retention. The list is
+// ordered by age, so the cost is proportional to the states dropped. s.mu is
+// held.
+func (s *Server) sweepLocked(now time.Time) {
+	for e := s.retainedAge.Front(); e != nil; e = s.retainedAge.Front() {
+		if now.Sub(e.Value.(*retainedState).ended) < s.retention {
+			return
 		}
+		s.dropRetainedLocked(e)
 	}
+}
+
+// dropRetainedLocked drops the retained state at e. s.mu is held.
+func (s *Server) dropRetainedLocked(e *list.Element) {
+	r := e.Value.(*retainedState)
+	s.retainedAge.Remove(e)
+	delete(s.retained, r.id)
+	delete(s.states, r.id)
+	s.retainedEntries -= r.entries
 }
 
 func (s *Server) lookup(id key.EndpointID) *session {
