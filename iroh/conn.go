@@ -162,6 +162,9 @@ type Conn struct {
 
 	pathState *socket.RemoteStateActor
 	pathConn  *connAdapter
+	// retireAfter is the endpoint's WithRetireRelayPathAfter duration, set
+	// once the AfterHandshake hooks accepted the connection.
+	retireAfter time.Duration
 }
 
 // resolveIdentity populates remoteID and alpn from the completed handshake the

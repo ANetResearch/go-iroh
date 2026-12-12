@@ -62,6 +62,8 @@ type Endpoint struct {
 	// outbound counts dials and dialed connections per remote; such remotes
 	// pass the relay admission (WithRelayAdmission).
 	outbound outboundSet
+	// retireRelayAfter is WithRetireRelayPathAfter's duration, or zero.
+	retireRelayAfter time.Duration
 	// knockClock and knockName are test hooks for the SNI knock: the clock
 	// both sides use, and a client name in place of the computed knock.
 	knockClock func() time.Time
@@ -162,6 +164,7 @@ type config struct {
 	candidateFilter  func(netip.AddrPort) bool
 	relayAdmission   func(key.EndpointID) bool
 	relayDial        func(ctx context.Context, network, addr string) (net.Conn, error)
+	retireRelayAfter time.Duration
 }
 
 // Option configures an [Endpoint] at [Bind] time.
@@ -742,6 +745,9 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 		// learns no candidate address and receives no probe.
 		HoldNATTraversal: true,
 	}
+	if c.retireRelayAfter > 0 {
+		quicConf.MigrationAckTimeout = RelayFailoverAckTimeout
+	}
 	if c.transportConfig != nil {
 		if c.transportConfig.KeepAlivePeriod != 0 {
 			quicConf.KeepAlivePeriod = c.transportConfig.KeepAlivePeriod
@@ -811,6 +817,7 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 		noResumption: c.noResumption,
 		sniKnock:     c.sniKnock,
 		candidateFilter: c.candidateFilter,
+		retireRelayAfter: c.retireRelayAfter,
 		// A nil udp means there is no IP transport (relay-only bind, or the js
 		// build where bindPacketConn never returns a socket), so IP addresses
 		// must not be advertised regardless of the requested disableIP.
@@ -2182,6 +2189,8 @@ func (e *Endpoint) afterHandshake(ctx context.Context, conn *Conn) error {
 	// Every hook accepted the peer: it may now learn this endpoint's
 	// candidate addresses and receive NAT traversal probes.
 	conn.releaseNATTraversal()
+	conn.retireAfter = e.retireRelayAfter
+	e.watchRelayRetirement(conn)
 	return nil
 }
 
@@ -2239,6 +2248,10 @@ func (e *Endpoint) registerConn(remote key.EndpointID, qc *quic.Conn, remoteAddr
 			qc.SetMigrationFallbackRemote(net.UDPAddrFromAddrPort(m.AddrPort()))
 			break
 		}
+	} else if pathAddr.Kind() == socket.AddrRelay && e.retireRelayAfter > 0 {
+		// The connection runs over the relay: that is the fallback when a
+		// direct route it moves onto fails, on the accepting side too.
+		qc.SetMigrationFallbackRemote(qc.RemoteAddr())
 	}
 	_, actor := e.remotes.AddConnectionActor(remote, adapter)
 	go func() {

@@ -128,6 +128,17 @@ type multipathOutgoing struct {
 	// forfeit the direct path for the connection's lifetime.
 	revertedRoute      netip.AddrPort
 	revertedRouteUntil monotime.Time
+
+	// Route failover state (Config.MigrationAckTimeout), see
+	// route_failover.go. migratedAt is when the connection moved onto
+	// migratedRemote; largestPNOnRoute is the largest 1-RTT packet number
+	// received from migratedRemote since then (peerOnRoute reports one
+	// was); failoverAt is when a failure sent the connection back to
+	// premigrationRemote, zero once a packet arrived from there.
+	migratedAt       monotime.Time
+	largestPNOnRoute protocol.PacketNumber
+	peerOnRoute      bool
+	failoverAt       monotime.Time
 }
 
 // qntRemigrationCooldown is how long after a revert a reverted route is
@@ -521,6 +532,7 @@ func (c *Conn) migrateOrdinarySendToQNTRoute(route netip.AddrPort, now monotime.
 	c.framer.QueueControlFrame(&wire.PingFrame{})
 	if c.multipathOut != nil {
 		c.multipathOut.migratedRemote = route
+		c.noteRouteMigrated(route, now)
 	}
 }
 
@@ -533,7 +545,13 @@ func (c *Conn) maybeRevertQNTMigrationOnPTO(now monotime.Time) {
 	if c.sentPacketHandler.PTOCount() < revertPTOThreshold {
 		return
 	}
+	if c.config.MigrationAckTimeout > 0 {
+		// Route failover judges PTOs together with the packet's age
+		// (qntAckTimeoutDeadline).
+		return
+	}
 	c.revertQNTMigration(now)
+	c.noteRouteFailed(now)
 }
 
 func (c *Conn) maybeRevertQNTMigrationOnIdle(now monotime.Time) {
@@ -542,6 +560,7 @@ func (c *Conn) maybeRevertQNTMigrationOnIdle(now monotime.Time) {
 		return
 	}
 	c.revertQNTMigration(now)
+	c.noteRouteFailed(now)
 }
 
 func (c *Conn) qntMigrationFallbackDeadline() monotime.Time {
@@ -575,6 +594,7 @@ func (c *Conn) revertQNTMigration(now monotime.Time) {
 	m.revertedRoute = m.migratedRemote
 	m.revertedRouteUntil = now.Add(qntRemigrationCooldown)
 	m.migratedRemote = netip.AddrPort{}
+	c.publishRouteState()
 	c.scheduleSending()
 }
 

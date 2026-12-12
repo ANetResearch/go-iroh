@@ -158,6 +158,10 @@ type Conn struct {
 	version     protocol.Version
 	config      *Config
 
+	// routeState is the published copy of the route failover state for
+	// RouteState (route_failover.go); written on the run goroutine only.
+	routeState atomic.Pointer[RouteState]
+
 	conn      sendConn
 	sendQueue sender
 
@@ -838,6 +842,10 @@ runLoop:
 			c.maybeRevertQNTMigrationOnPTO(now)
 		}
 		c.maybeRevertQNTMigrationOnIdle(now)
+		c.maybeRevertQNTMigrationOnAckTimeout(now)
+		if c.routeFailoverExpired(now) {
+			c.destroyImpl(c.idleTimeoutError())
+		}
 		if c.qntHandleRetryDeadline(now) {
 			c.scheduleSending()
 		}
@@ -1086,6 +1094,9 @@ func (c *Conn) maybeResetTimer() {
 		deadline = t
 	}
 	if t := c.qntMigrationFallbackDeadline(); !t.IsZero() && t.Before(deadline) {
+		deadline = t
+	}
+	if t := c.nextRouteDeadline(); !t.IsZero() && t.Before(deadline) {
 		deadline = t
 	}
 	if t := c.qntNextRetryDeadline(); !t.IsZero() && t.Before(deadline) {
@@ -1597,6 +1608,7 @@ func (c *Conn) handleShortHeaderPacket(
 	// unless address discovery was negotiated to report, so it is inert (and
 	// byte-identical) on a connection that did not negotiate QAD.
 	c.maybeQueueObservedAddr(p.remoteAddr)
+	c.noteRouteReceive(p.remoteAddr, pid, pn, isNonProbing, p.rcvTime)
 
 	// QNT probes are PATH_CHALLENGE packets sent to advertised candidate
 	// addresses. Answer here so the peer can match the PATH_RESPONSE to its QNT
@@ -1648,6 +1660,9 @@ func (c *Conn) handleShortHeaderPacket(
 	if !shouldSwitchPath || pn != c.largestRcvdAppData {
 		return true, nil
 	}
+	if c.routeSwitchRefused(p.remoteAddr, p.rcvTime) {
+		return true, nil
+	}
 	c.pathManager.SwitchToPath(p.remoteAddr)
 	c.connIDManager.SwitchToPath(path)
 	// After validating a new client address, the server should send a new token.
@@ -1662,6 +1677,7 @@ func (c *Conn) handleShortHeaderPacket(
 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
 	c.resetMTUDiscoverer(p.rcvTime, initialPacketSize, c.maxMTU())
 	c.conn.ChangeRemoteAddr(p.remoteAddr, p.info)
+	c.notePassiveRouteSwitch(p.remoteAddr, p.rcvTime)
 	if c.qlogger != nil {
 		// the TupleID "" refers to the active path
 		c.qlogger.RecordEvent(tupleAssignedEvent("", c.conn.LocalAddr(), p.remoteAddr))

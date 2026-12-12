@@ -226,6 +226,20 @@ type Config struct {
 	// has authenticated it.
 	HoldNATTraversal bool
 
+	// MigrationAckTimeout enables route failover for a connection whose path-0
+	// send address moved onto a validated QNT route and that knows a fallback
+	// address (the address it used before, or one set with
+	// [Conn.SetMigrationFallbackRemote]). The route is declared failed when an
+	// ack-eliciting packet sent on it has gone unacknowledged for this long,
+	// or after three consecutive PTOs, whichever comes first; the connection
+	// then sends to the fallback again. If nothing arrives from the fallback
+	// within the same duration, the connection is closed with an idle timeout
+	// error. A server whose peer moved onto a route also fails over, and a
+	// client follows a peer that has gone back to the fallback. Zero keeps
+	// the upstream behaviour: failover after three PTOs or a long silence,
+	// and no close.
+	MigrationAckTimeout time.Duration
+
 	// SendObservedAddressReports enables sending QUIC Address Discovery
 	// OBSERVED_ADDRESS frames (draft-seemann-quic-address-discovery): on each
 	// 1-RTT packet received from the peer this endpoint reports the peer's source
