@@ -379,31 +379,6 @@ func TestUnsolicitedCountsBatchDatagrams(t *testing.T) {
 	}
 }
 
-// TestUnsolicitedAfterDestinationReconnects checks that a solicitation is
-// bound to the destination's session: a new session of the same endpoint has
-// not answered anyone yet.
-func TestUnsolicitedAfterDestinationReconnects(t *testing.T) {
-	srv, src, dst := unsolicitedPair(t, WithUnsolicitedLimit(2, time.Hour))
-	dst.noteSentTo(src.id)
-	now := time.Now()
-	for i := range 10 {
-		if !srv.admitUnsolicited(src, dst, 1, now) {
-			t.Fatalf("solicited datagram %d refused", i)
-		}
-	}
-	dst2 := &session{id: dst.id, send: make(chan *[]byte, 16), maxQueuedBytes: 1 << 20}
-	srv.register(dst2)
-	admitted := 0
-	for range 10 {
-		if srv.admitUnsolicited(src, dst2, 1, now) {
-			admitted++
-		}
-	}
-	if admitted != 2 {
-		t.Fatalf("admitted %d datagrams to the new session, want 2", admitted)
-	}
-}
-
 // TestUnsolicitedTableBounded checks that a source cannot reset its windows by
 // addressing more destinations than its table holds.
 func TestUnsolicitedTableBounded(t *testing.T) {
@@ -413,6 +388,7 @@ func TestUnsolicitedTableBounded(t *testing.T) {
 	for i := range dsts {
 		sk, _ := key.GenerateSecretKey()
 		dsts[i] = &session{id: sk.Public().EndpointID()}
+		srv.register(dsts[i])
 	}
 	for i, d := range dsts[:maxUnsolicited] {
 		if !srv.admitUnsolicited(src, d, 1, now) {
@@ -425,8 +401,8 @@ func TestUnsolicitedTableBounded(t *testing.T) {
 	if srv.admitUnsolicited(src, dsts[0], 1, now) {
 		t.Fatal("second datagram to the first destination admitted in its window")
 	}
-	if len(src.unsolicited) > maxUnsolicited {
-		t.Fatalf("table size %d exceeds %d", len(src.unsolicited), maxUnsolicited)
+	if len(src.state.out) > maxUnsolicited {
+		t.Fatalf("table size %d exceeds %d", len(src.state.out), maxUnsolicited)
 	}
 	later := now.Add(10 * time.Second)
 	if !srv.admitUnsolicited(src, dsts[maxUnsolicited], 1, later) {
@@ -457,7 +433,9 @@ func TestInboundCapAcrossSources(t *testing.T) {
 	var sources []*session
 	for range 4 {
 		k, _ := key.GenerateSecretKey()
-		sources = append(sources, &session{id: k.Public().EndpointID()})
+		src := &session{id: k.Public().EndpointID()}
+		srv.register(src)
+		sources = append(sources, src)
 	}
 	payload := make([]byte, 1000)
 	var wg sync.WaitGroup

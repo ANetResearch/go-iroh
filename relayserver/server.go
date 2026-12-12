@@ -64,9 +64,9 @@ const (
 // finding SR-15).
 const (
 	// DefaultUnsolicitedLimit and DefaultUnsolicitedWindow bound unsolicited
-	// traffic: until a destination has sent a datagram to a source in the
-	// destination's current session, the source may send it at most
-	// DefaultUnsolicitedLimit datagrams per DefaultUnsolicitedWindow.
+	// traffic: until a destination has sent a datagram to a source, the
+	// source may send it at most DefaultUnsolicitedLimit datagrams per
+	// DefaultUnsolicitedWindow.
 	DefaultUnsolicitedLimit  = 32
 	DefaultUnsolicitedWindow = 10 * time.Second
 	// DefaultInboundRate bounds the bytes per second the relay forwards to
@@ -84,12 +84,34 @@ const (
 // as when the notice is dropped by a full send queue.
 const maxSentTo = 1024
 
-// maxUnsolicited bounds a session's table of destinations it sends to
-// unsolicited. Entries whose window has ended and entries that merely cache a
-// solicitation are evicted when the table is full; if every entry is a live
-// window, a datagram to yet another destination is dropped, so a source cannot
-// reset its windows by cycling through more destinations than the table holds.
-const maxUnsolicited = 1024
+// Bounds of the per-endpoint state of the unsolicited-traffic limit
+// (peerState).
+const (
+	// maxUnsolicited bounds an endpoint's table of destinations it sends to
+	// unsolicited. Entries whose window has ended and entries that merely
+	// cache a solicitation are evicted when the table is full; if every entry
+	// is a live window, a datagram to yet another destination is dropped, so
+	// a source cannot reset its windows by cycling through more destinations
+	// than the table holds.
+	maxUnsolicited = 1024
+	// maxAnswered bounds an endpoint's set of peers it has sent to. Unlike
+	// sentTo it is never cleared: when it is full, the less recently
+	// answered half is evicted, so a peer the endpoint keeps answering stays
+	// in it.
+	maxAnswered = 4096
+	// answeredResolution is the resolution of the answer times kept in the
+	// set; an entry is rewritten at most this often.
+	answeredResolution = time.Second
+	// stateRetention is how long an endpoint's state outlives its last
+	// session. A session of the same endpoint that starts within it takes the
+	// state over, so a reconnect neither resets the endpoint's windows as a
+	// source nor forgets whom it has answered as a destination. It is longer
+	// than any unsolicited window, so a source gains nothing by reconnecting.
+	stateRetention = time.Minute
+	// maxRetained bounds the states kept for endpoints without a session.
+	// Past it, a departing endpoint's state is dropped at once.
+	maxRetained = 1 << 16
+)
 
 // Server is an iroh relay protocol HTTP handler.
 type Server struct {
@@ -113,9 +135,15 @@ type Server struct {
 	// a session cannot slip past a Disconnect issued while it was being set
 	// up.
 	disconnectEpoch atomic.Uint64
-	// sessionGen numbers sessions (session.gen).
-	sessionGen atomic.Uint64
-	metrics    relayMetrics
+	// states holds the traffic-control state of every endpoint with a
+	// session, and of endpoints whose last session ended less than
+	// stateRetention ago (retained, with the time it ended). Guarded by mu.
+	states    map[key.EndpointID]*peerState
+	retained  map[key.EndpointID]time.Time
+	lastSweep time.Time
+	// stateGen numbers peerStates (peerState.gen).
+	stateGen atomic.Uint64
+	metrics  relayMetrics
 }
 
 type relayMetrics struct {
@@ -163,11 +191,18 @@ func WithMaxClients(n int) Option {
 }
 
 // WithUnsolicitedLimit sets the unsolicited-traffic limit: until destination D
-// has sent at least one datagram to source S in D's current session, S may
-// send D at most n datagrams (counting each datagram of a batch) per window,
-// and further datagrams are dropped. Windows are fixed, starting at S's first
-// unsolicited datagram to D. The default is [DefaultUnsolicitedLimit] per
-// [DefaultUnsolicitedWindow]; n <= 0 or window <= 0 disables the limit.
+// has sent at least one datagram to source S, S may send D at most n datagrams
+// (counting each datagram of a batch) per window, and further datagrams are
+// dropped. Windows are fixed, starting at S's first unsolicited datagram to D.
+//
+// The state behind the limit belongs to the endpoints, not to their sessions:
+// a reconnect of S does not reset its windows, and D's record of whom it has
+// answered survives a reconnect of D and does not depend on the table of
+// peers that receive D's departure notice, which is cleared when full. Both
+// are kept for a minute after an endpoint's last session ends.
+//
+// The default is [DefaultUnsolicitedLimit] per [DefaultUnsolicitedWindow];
+// n <= 0 or window <= 0 disables the limit.
 func WithUnsolicitedLimit(n int, window time.Duration) Option {
 	return func(s *Server) {
 		s.unsolicitedLimit = n
@@ -248,6 +283,8 @@ func New() *Server { return NewWithOptions() }
 func NewWithOptions(opts ...Option) *Server {
 	s := &Server{
 		clients:              make(map[key.EndpointID]*session),
+		states:               make(map[key.EndpointID]*peerState),
+		retained:             make(map[key.EndpointID]time.Time),
 		establishTimeout:     defaultEstablishTimeout,
 		captivePortalTimeout: defaultCaptivePortalTimeout,
 		writeTimeout:         defaultWriteTimeout,
@@ -368,10 +405,7 @@ func isValidCaptivePortalChallenge(s string) bool {
 }
 
 type session struct {
-	id key.EndpointID
-	// gen identifies this session among all sessions of the server; it is
-	// never 0 for a registered session.
-	gen            uint64
+	id             key.EndpointID
 	version        relayproto.ProtocolVersion
 	send           chan *[]byte
 	queuedBytes    atomic.Int64
@@ -387,28 +421,52 @@ type session struct {
 	// sentTo holds the peers this session has sent a datagram to, which are
 	// exactly the peers that hold a relay route back to it (a client records a
 	// route only on receipt, internal/socket/relay_actor.go:888) and so the
-	// only ones its departure concerns. It also tells the unsolicited-traffic
-	// limit which sources this session has answered. Only the session's read
-	// goroutine writes it, under sentToMu; that goroutine reads it without the
-	// lock, other sessions' read goroutines read it under the lock.
-	sentToMu sync.RWMutex
-	sentTo   map[key.EndpointID]bool
+	// only ones its departure concerns. It is read and written solely by the
+	// session's read goroutine, which also runs the deferred unregister, and
+	// needs no lock of its own. The unsolicited-traffic limit does not use it
+	// (see peerState.answered).
+	sentTo map[key.EndpointID]bool
 
-	// unsolicited holds, per destination, this session's state under the
-	// unsolicited-traffic limit. Read goroutine only.
-	unsolicited map[key.EndpointID]*unsolicitedState
+	// state is the endpoint's traffic-control state, shared with the
+	// endpoint's other and later sessions; set by register.
+	state *peerState
 
 	// inbound is the per-destination inbound cap, shared by every source that
 	// sends to this session; nil when the cap is off.
 	inbound *rateLimiter
 }
 
-// unsolicitedState is a source session's state toward one destination.
+// peerState is the unsolicited-traffic state of one endpoint ID. It belongs to
+// the endpoint, not to a session: every session of the endpoint, including one
+// that replaces another and one that starts within stateRetention of the last
+// one's end, uses the same peerState. Sessions of different endpoints read
+// each other's state, so it has its own lock; no code holds two peerState
+// locks at once.
+type peerState struct {
+	gen uint64 // unique per peerState, never 0
+
+	mu sync.Mutex
+	// answered holds the peers this endpoint has sent a datagram to, with the
+	// time of the last one (Unix nanoseconds, rewritten at most every
+	// answeredResolution): as a destination, the sources it has answered.
+	// Bounded by maxAnswered.
+	answered map[key.EndpointID]int64
+	// out holds, per destination, this endpoint's state as a source under the
+	// limit. Bounded by maxUnsolicited.
+	out map[key.EndpointID]*unsolicitedState
+
+	// sessions counts the registered sessions using this state. Guarded by
+	// Server.mu.
+	sessions int
+}
+
+// unsolicitedState is a source endpoint's state toward one destination.
 type unsolicitedState struct {
-	// solicitedBy is the gen of the destination session known to have sent
-	// to the source, or 0. While it is the destination's current session, the
-	// source is not limited. A gen rather than a pointer, so that the table
-	// does not keep ended sessions in memory.
+	// solicitedBy is the gen of the destination's peerState once that state
+	// has been seen to hold the source as answered, or 0. While the
+	// destination still has that state, the source is not limited and need
+	// not look again. A gen rather than a pointer, so that the table does not
+	// keep dropped states in memory.
 	solicitedBy uint64
 	windowStart time.Time
 	count       int
@@ -724,6 +782,9 @@ func (s *Server) handleClientMsg(src *session, msg relayproto.ClientToRelayMsg) 
 			return
 		}
 		src.noteSentTo(msg.DstEndpointID)
+		if src.state != nil {
+			src.state.noteAnswered(dst.id, time.Now())
+		}
 		out := relayproto.RelayToClientMsg{
 			Type:             relayproto.FrameRelayToClientDatagram,
 			RemoteEndpointID: src.id,
@@ -762,23 +823,37 @@ func (s *Server) admitUnsolicited(src, dst *session, n int, now time.Time) bool 
 	if s.unsolicitedLimit <= 0 || s.unsolicitedWindow <= 0 {
 		return true
 	}
-	st := src.unsolicited[dst.id]
-	if st != nil && st.solicitedBy != 0 && st.solicitedBy == dst.gen {
+	ss, ds := src.state, dst.state
+	if ss == nil || ds == nil {
+		return false // only a session that was never registered has no state
+	}
+	ss.mu.Lock()
+	st := ss.out[dst.id]
+	solicited := st != nil && st.solicitedBy == ds.gen
+	ss.mu.Unlock()
+	if solicited {
 		return true
 	}
-	if dst.hasSentTo(src.id) {
-		// Solicited: remember it, so later datagrams skip dst's lock. A full
-		// table only costs the lookup again.
+	// Ask the destination's state with the source's lock released: no code
+	// holds two peerState locks.
+	answered := ds.hasAnswered(src.id)
+
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	st = ss.out[dst.id]
+	if answered {
+		// Remember it, so later datagrams skip dst's lock. A full table only
+		// costs the lookup again.
 		if st == nil {
-			st = src.unsolicitedEntry(dst.id, now, s.unsolicitedWindow)
+			st = ss.newUnsolicitedLocked(dst.id, now, s.unsolicitedWindow)
 		}
 		if st != nil {
-			st.solicitedBy = dst.gen
+			st.solicitedBy = ds.gen
 		}
 		return true
 	}
 	if st == nil {
-		if st = src.unsolicitedEntry(dst.id, now, s.unsolicitedWindow); st == nil {
+		if st = ss.newUnsolicitedLocked(dst.id, now, s.unsolicitedWindow); st == nil {
 			return false
 		}
 	}
@@ -794,33 +869,77 @@ func (s *Server) admitUnsolicited(src, dst *session, n int, now time.Time) bool 
 	return true
 }
 
-// unsolicitedEntry returns a new entry for id in s's unsolicited table, or nil
-// when the table is full of live windows. Read goroutine only.
-func (s *session) unsolicitedEntry(id key.EndpointID, now time.Time, window time.Duration) *unsolicitedState {
-	if s.unsolicited == nil {
-		s.unsolicited = make(map[key.EndpointID]*unsolicitedState)
+// newUnsolicitedLocked returns a new entry for id in p's table of
+// destinations, or nil when the table is full of live windows. p.mu is held.
+func (p *peerState) newUnsolicitedLocked(id key.EndpointID, now time.Time, window time.Duration) *unsolicitedState {
+	if p.out == nil {
+		p.out = make(map[key.EndpointID]*unsolicitedState)
 	}
-	if len(s.unsolicited) >= maxUnsolicited {
-		for k, st := range s.unsolicited {
+	if len(p.out) >= maxUnsolicited {
+		for k, st := range p.out {
 			if st.solicitedBy != 0 || now.Sub(st.windowStart) >= window {
-				delete(s.unsolicited, k)
+				delete(p.out, k)
 			}
 		}
-		if len(s.unsolicited) >= maxUnsolicited {
+		if len(p.out) >= maxUnsolicited {
 			return nil
 		}
 	}
 	st := &unsolicitedState{windowStart: now}
-	s.unsolicited[id] = st
+	p.out[id] = st
 	return st
 }
 
-// hasSentTo reports whether s has sent a datagram to id in this session. Any
-// goroutine.
-func (s *session) hasSentTo(id key.EndpointID) bool {
-	s.sentToMu.RLock()
-	defer s.sentToMu.RUnlock()
-	return s.sentTo[id]
+// hasAnswered reports whether the endpoint has sent a datagram to id.
+func (p *peerState) hasAnswered(id key.EndpointID) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, ok := p.answered[id]
+	return ok
+}
+
+// noteAnswered records that the endpoint has sent a datagram to id.
+func (p *peerState) noteAnswered(id key.EndpointID, now time.Time) {
+	t := now.UnixNano()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	last, ok := p.answered[id]
+	if ok && t-last < int64(answeredResolution) {
+		return
+	}
+	if p.answered == nil {
+		p.answered = make(map[key.EndpointID]int64)
+	} else if !ok && len(p.answered) >= maxAnswered {
+		p.evictAnsweredLocked()
+	}
+	p.answered[id] = t
+}
+
+// evictAnsweredLocked removes the less recently answered half of the full
+// answered set. Sorting once per maxAnswered/2 insertions keeps the cost per
+// insertion small. p.mu is held.
+func (p *peerState) evictAnsweredLocked() {
+	times := make([]int64, 0, len(p.answered))
+	for _, t := range p.answered {
+		times = append(times, t)
+	}
+	slices.Sort(times)
+	cutoff := times[len(times)/2]
+	for id, t := range p.answered {
+		if t < cutoff {
+			delete(p.answered, id)
+		}
+	}
+	// Many equal times (answers within one resolution step) can leave the set
+	// full; then drop entries at the cutoff too until half is gone.
+	for id, t := range p.answered {
+		if len(p.answered) <= maxAnswered/2 {
+			break
+		}
+		if t == cutoff {
+			delete(p.answered, id)
+		}
+	}
 }
 
 // end ends the session: its loops stop and its WebSocket closes.
@@ -834,18 +953,39 @@ func (s *session) end() {
 }
 
 func (s *Server) register(sess *session) *session {
-	sess.gen = s.sessionGen.Add(1)
+	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.maybeSweepLocked(now)
+	st := s.states[sess.id]
+	if st == nil {
+		st = &peerState{gen: s.stateGen.Add(1)}
+		s.states[sess.id] = st
+	}
+	delete(s.retained, sess.id)
+	st.sessions++
+	sess.state = st
 	old := s.clients[sess.id]
 	s.clients[sess.id] = sess
 	return old
 }
 
 func (s *Server) unregister(sess *session) {
+	now := time.Now()
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st := sess.state; st != nil && s.states[sess.id] == st {
+		st.sessions--
+		if st.sessions <= 0 {
+			s.maybeSweepLocked(now)
+			if len(s.retained) < maxRetained {
+				s.retained[sess.id] = now
+			} else {
+				delete(s.states, sess.id)
+			}
+		}
+	}
 	if s.clients[sess.id] != sess {
-		s.mu.Unlock()
 		return
 	}
 	delete(s.clients, sess.id)
@@ -858,7 +998,23 @@ func (s *Server) unregister(sess *session) {
 			peer.enqueue(relayproto.RelayToClientMsg{Type: relayproto.FrameEndpointGone, EndpointGone: sess.id})
 		}
 	}
-	s.mu.Unlock()
+}
+
+// maybeSweepLocked drops the retained states older than stateRetention, at
+// most once per quarter of it, and at most once per second while the retained
+// set is full. s.mu is held.
+func (s *Server) maybeSweepLocked(now time.Time) {
+	since := now.Sub(s.lastSweep)
+	if since < stateRetention/4 && (len(s.retained) < maxRetained || since < time.Second) {
+		return
+	}
+	s.lastSweep = now
+	for id, ended := range s.retained {
+		if now.Sub(ended) >= stateRetention {
+			delete(s.retained, id)
+			delete(s.states, id)
+		}
+	}
 }
 
 func (s *Server) lookup(id key.EndpointID) *session {
@@ -903,8 +1059,6 @@ func (s *session) noteSentTo(id key.EndpointID) {
 	if s.sentTo[id] {
 		return
 	}
-	s.sentToMu.Lock()
-	defer s.sentToMu.Unlock()
 	if s.sentTo == nil {
 		s.sentTo = make(map[key.EndpointID]bool)
 	} else if len(s.sentTo) >= maxSentTo {
