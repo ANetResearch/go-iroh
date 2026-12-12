@@ -512,7 +512,12 @@ func drive(args []string) error {
 		last := idleSamples[len(idleSamples)-1]
 		res.IdleRSS = last.Server.RSSKiB
 		res.PerClientKiB = last.PerClientK
-		res.LiveKiB = last.LivePerCK
+		// Live memory: heap and stacks right after a collection, without the
+		// garbage that accumulates between collections.
+		if _, err := ch.call("gc"); err != nil {
+			return err
+		}
+		res.LiveKiB = take("idle-gc", res.Reached).LivePerCK
 		var cpu float64
 		for _, s := range idleSamples {
 			cpu += s.CPUPerSec
