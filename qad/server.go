@@ -14,9 +14,12 @@
 // no streams and no datagrams are accepted, the server never sends application
 // data, and it waits for the client to close the connection with code 1 and
 // reason "finished". Unlike the reference, this server bounds what a client can
-// hold: the number of open connections in total and per client host, the
-// lifetime of a connection, and the number of handshakes in progress, above
-// which a client must first prove its address with a QUIC Retry.
+// hold: the number of open connections in total, per client host and per client
+// network, the lifetime of a connection, and the number of handshakes in
+// progress, above which a client must first prove its address with a QUIC
+// Retry. When every connection slot is taken, a new client takes over the slot
+// of the oldest connection that has had its report, so that holding
+// connections open cannot deny the service to others.
 //
 // The server logs nothing. It keeps counters only ([Server.Snapshot]) and
 // never records a client address beyond the lifetime of its connection.
@@ -25,6 +28,7 @@
 package qad
 
 import (
+	"container/list"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -53,8 +57,9 @@ const (
 	// CloseReason is the reason phrase sent with [CloseCode].
 	CloseReason = "finished"
 	// BusyCode and BusyReason close a connection whose handshake completed
-	// while its host already held MaxConnsPerHost connections. They are
-	// specific to this server; iroh clients treat any close alike.
+	// while its host already held MaxConnsPerHost connections, or its
+	// network MaxConnsPerNetwork. They are specific to this server; iroh
+	// clients treat any close alike.
 	BusyCode   = 2
 	BusyReason = "busy"
 )
@@ -64,13 +69,25 @@ const (
 // connections held open added 98 MiB), so DefaultMaxConns bounds the memory
 // clients can hold at about 400 MiB.
 const (
-	DefaultMaxConns         = 4096
-	DefaultMaxConnsPerHost  = 64
-	DefaultMaxLifetime      = time.Minute
-	DefaultIdleTimeout      = 30 * time.Second
-	DefaultHandshakeTimeout = 5 * time.Second
-	DefaultRetryAbove       = 64
+	DefaultMaxConns           = 4096
+	DefaultMaxConnsPerHost    = 64
+	DefaultMaxConnsPerNetwork = 256
+	DefaultMaxLifetime        = time.Minute
+	DefaultIdleTimeout        = 30 * time.Second
+	DefaultHandshakeTimeout   = 5 * time.Second
+	DefaultRetryAbove         = 64
 )
+
+// defaultEvictAfter is how long a connection must have been established
+// before a new client may take over its slot when MaxConns is reached. The
+// server reports the client's address in reply to the client's first 1-RTT
+// packet, so after this time the report has been delivered unless the round
+// trip takes longer.
+const defaultEvictAfter = 2 * time.Second
+
+// maxEvicting bounds the evicted connections that are still closing, during
+// which the server holds up to this many connections beyond MaxConns.
+const maxEvicting = 64
 
 // Config configures a [Server].
 type Config struct {
@@ -83,13 +100,21 @@ type Config struct {
 	GetCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 
 	// MaxConns bounds the connections open at once, handshakes included.
-	// Past it new connection attempts are refused. 0 means
-	// [DefaultMaxConns].
+	// At the bound, a new connection attempt takes over the slot of the
+	// oldest connection that has been established for at least two seconds,
+	// and so has had its report; that connection is closed with
+	// [CloseCode]. If no connection qualifies, the attempt is refused. 0
+	// means [DefaultMaxConns].
 	MaxConns int
 	// MaxConnsPerHost bounds the connections open at once from one client
 	// host: one IPv4 address or one IPv6 /64. 0 means
 	// [DefaultMaxConnsPerHost]; negative disables the bound.
 	MaxConnsPerHost int
+	// MaxConnsPerNetwork bounds the connections open at once from one client
+	// network: one IPv4 /24 or one IPv6 /48, the smallest block that is
+	// commonly assigned to a single customer. 0 means
+	// [DefaultMaxConnsPerNetwork]; negative disables the bound.
+	MaxConnsPerNetwork int
 	// MaxLifetime is how long a connection may stay open; the server then
 	// closes it with [CloseCode]. go-iroh clients close a QAD connection as
 	// soon as they have their report; iroh clients keep it open and open a
@@ -116,6 +141,9 @@ func (c Config) withDefaults() Config {
 	if c.MaxConnsPerHost == 0 {
 		c.MaxConnsPerHost = DefaultMaxConnsPerHost
 	}
+	if c.MaxConnsPerNetwork == 0 {
+		c.MaxConnsPerNetwork = DefaultMaxConnsPerNetwork
+	}
 	if c.MaxLifetime == 0 {
 		c.MaxLifetime = DefaultMaxLifetime
 	}
@@ -137,7 +165,7 @@ func (c Config) withDefaults() Config {
 var (
 	ErrServerClosed = errors.New("qad: server closed")
 	errTooManyConns = errors.New("qad: too many connections")
-	errTooManyHost  = errors.New("qad: too many connections from one host")
+	errTooManyHost  = errors.New("qad: too many connections from one host or network")
 )
 
 // Server is a QUIC Address Discovery server. Create one with [Listen] or
@@ -153,12 +181,26 @@ type Server struct {
 
 	mu         sync.Mutex
 	closed     bool
-	conns      int                   // open connections, handshakes included
-	perHost    map[netip.Prefix]int  // open connections per client host
-	open       map[*quic.Conn]func() // established connections and their lifetime timer stops
-	handshakes atomic.Int64          // handshakes in progress
+	conns      int                         // open connections, handshakes included
+	evicting   int                         // evicted connections not yet ended; counted in conns
+	perPrefix  map[netip.Prefix]int        // counted connections per client host and network
+	open       map[*quic.Conn]*established // established connections
+	byAge      list.List                   // of *established, oldest first
+	evictAfter time.Duration               // defaultEvictAfter; tests shorten it
+	handshakes atomic.Int64                // handshakes in progress
 
 	m serverMetrics
+}
+
+// established is an established connection: its tracker, when its
+// handshake completed, how to stop its lifetime timer, and its place in
+// Server.byAge (nil once evicted).
+type established struct {
+	conn  *quic.Conn
+	t     *tracker
+	since time.Time
+	stop  func()
+	elem  *list.Element
 }
 
 type serverMetrics struct {
@@ -167,6 +209,7 @@ type serverMetrics struct {
 	retries          atomic.Uint64
 	handshakesFailed atomic.Uint64
 	lifetimeClosed   atomic.Uint64
+	evicted          atomic.Uint64
 }
 
 // certPair caches the conversion of the caller's certificate to the QUIC
@@ -202,11 +245,12 @@ func serve(pc net.PacketConn, cfg Config, ownsPC bool) (*Server, error) {
 		return nil, errors.New("qad: Config.GetCertificate is required")
 	}
 	s := &Server{
-		cfg:     cfg.withDefaults(),
-		pc:      pc,
-		ownsPC:  ownsPC,
-		perHost: make(map[netip.Prefix]int),
-		open:    make(map[*quic.Conn]func()),
+		cfg:        cfg.withDefaults(),
+		pc:         pc,
+		ownsPC:     ownsPC,
+		perPrefix:  make(map[netip.Prefix]int),
+		open:       make(map[*quic.Conn]*established),
+		evictAfter: defaultEvictAfter,
 	}
 	s.tr = &quic.Transport{
 		Conn:                pc,
@@ -262,13 +306,15 @@ func (s *Server) Conns() int {
 //   - connections_accepted: handshakes completed. Each such client is sent
 //     one OBSERVED_ADDRESS report per distinct address it uses, provided it
 //     negotiated address discovery, as go-iroh and iroh clients do.
-//   - initials_refused: Initial packets refused because of MaxConns or
-//     MaxConnsPerHost (a client's first flight can span two Initial packets),
-//     plus connections closed with [BusyCode] after their handshake because
-//     their host was over MaxConnsPerHost.
+//   - initials_refused: Initial packets refused because of MaxConns,
+//     MaxConnsPerHost or MaxConnsPerNetwork (a client's first flight can span
+//     two Initial packets), plus connections closed with [BusyCode] after
+//     their handshake because their host or network was over its bound.
 //   - retries_sent: Initial packets answered with a Retry.
 //   - handshakes_failed: handshakes that failed or timed out.
 //   - lifetime_closed: connections closed because of MaxLifetime.
+//   - connections_evicted: connections closed to give their slot to a new
+//     client at MaxConns.
 func (s *Server) Snapshot() metrics.Snapshot {
 	return metrics.Snapshot{
 		"connections_accepted": s.m.accepted.Load(),
@@ -276,6 +322,7 @@ func (s *Server) Snapshot() metrics.Snapshot {
 		"retries_sent":         s.m.retries.Load(),
 		"handshakes_failed":    s.m.handshakesFailed.Load(),
 		"lifetime_closed":      s.m.lifetimeClosed.Load(),
+		"connections_evicted":  s.m.evicted.Load(),
 	}
 }
 
@@ -290,8 +337,8 @@ func (s *Server) Close() error {
 	}
 	s.closed = true
 	open := make([]*quic.Conn, 0, len(s.open))
-	for c, stop := range s.open {
-		stop()
+	for c, e := range s.open {
+		e.stop()
 		open = append(open, c)
 	}
 	s.mu.Unlock()
@@ -317,36 +364,75 @@ func (s *Server) Close() error {
 	return err
 }
 
-// hostKey is the per-host bucket of addr: the IPv4 address, or the IPv6 /64.
-func hostKey(addr net.Addr) (netip.Prefix, bool) {
+// clientKeys returns the per-host bucket of addr (the IPv4 address, or the
+// IPv6 /64) and its per-network bucket (the IPv4 /24, or the IPv6 /48).
+func clientKeys(addr net.Addr) (host, network netip.Prefix, ok bool) {
 	ua, ok := addr.(*net.UDPAddr)
 	if !ok {
-		return netip.Prefix{}, false
+		return netip.Prefix{}, netip.Prefix{}, false
 	}
 	ip, ok := netip.AddrFromSlice(ua.IP)
 	if !ok {
-		return netip.Prefix{}, false
+		return netip.Prefix{}, netip.Prefix{}, false
 	}
 	ip = ip.Unmap()
-	bits := 32
+	hostBits, netBits := 32, 24
 	if ip.Is6() {
-		bits = 64
+		hostBits, netBits = 64, 48
 	}
-	p, err := ip.Prefix(bits)
+	host, err := ip.Prefix(hostBits)
 	if err != nil {
-		return netip.Prefix{}, false
+		return netip.Prefix{}, netip.Prefix{}, false
 	}
-	return p, true
+	network, err = ip.Prefix(netBits)
+	if err != nil {
+		return netip.Prefix{}, netip.Prefix{}, false
+	}
+	return host, network, true
+}
+
+// clientFullLocked reports whether host or network already holds as many
+// counted connections as its bound allows. s.mu must be held.
+func (s *Server) clientFullLocked(host, network netip.Prefix) bool {
+	return (s.cfg.MaxConnsPerHost > 0 && s.perPrefix[host] >= s.cfg.MaxConnsPerHost) ||
+		(s.cfg.MaxConnsPerNetwork > 0 && s.perPrefix[network] >= s.cfg.MaxConnsPerNetwork)
+}
+
+// countClientLocked adds delta to the counts of host and network. s.mu must
+// be held.
+func (s *Server) countClientLocked(host, network netip.Prefix, delta int) {
+	for _, p := range [2]netip.Prefix{host, network} {
+		if n := s.perPrefix[p] + delta; n > 0 {
+			s.perPrefix[p] = n
+		} else {
+			delete(s.perPrefix, p)
+		}
+	}
+}
+
+// perClientBounds reports whether either per-client bound is enabled.
+func (s *Server) perClientBounds() bool {
+	return s.cfg.MaxConnsPerHost > 0 || s.cfg.MaxConnsPerNetwork > 0
 }
 
 // verifySourceAddress asks for a Retry when too many handshakes are in
-// progress. It runs before connContext for attempts without a valid token.
-func (s *Server) verifySourceAddress(net.Addr) bool {
-	if s.cfg.RetryAbove < 0 || s.handshakes.Load() >= int64(s.cfg.RetryAbove) {
-		s.m.retries.Add(1)
-		return true
+// progress, and when the source's host or network is already at its bound. It
+// runs before connContext for attempts without a valid token. In the second
+// case the attempt that returns through the Retry has a proven address and is
+// refused in connContext, before the server does any TLS work for it.
+func (s *Server) verifySourceAddress(addr net.Addr) bool {
+	retry := s.cfg.RetryAbove < 0 || s.handshakes.Load() >= int64(s.cfg.RetryAbove)
+	if !retry && s.perClientBounds() {
+		if host, network, ok := clientKeys(addr); ok {
+			s.mu.Lock()
+			retry = s.clientFullLocked(host, network)
+			s.mu.Unlock()
+		}
 	}
-	return false
+	if retry {
+		s.m.retries.Add(1)
+	}
+	return retry
 }
 
 type trackerKey struct{}
@@ -355,12 +441,16 @@ type trackerKey struct{}
 type tracker struct {
 	s           *Server
 	host        netip.Prefix
+	network     netip.Prefix
 	hasHost     bool
 	handshaking atomic.Bool
 	release     sync.Once
 	// hostCounted reports whether the connection counts toward its host's
-	// MaxConnsPerHost; ended, that end has run. Both guarded by s.mu.
+	// MaxConnsPerHost and its network's MaxConnsPerNetwork; evicted, that
+	// it was closed to free its slot; ended, that end has run. All guarded
+	// by s.mu.
 	hostCounted bool
+	evicted     bool
 	ended       bool
 }
 
@@ -372,70 +462,121 @@ func (t *tracker) handshakeDone() {
 }
 
 // end releases the connection's slots. It runs once, when the connection's
-// context ends (close, idle timeout, failed handshake).
-func (t *tracker) end() {
+// context ends (close, idle timeout, failed handshake), with the cause.
+func (t *tracker) end(cause error) {
 	t.release.Do(func() {
 		if t.handshaking.CompareAndSwap(true, false) {
 			t.s.handshakes.Add(-1)
-			t.s.m.handshakesFailed.Add(1)
+			if !closedAfterHandshake(cause) {
+				t.s.m.handshakesFailed.Add(1)
+			}
 		}
 		s := t.s
 		s.mu.Lock()
 		s.conns--
 		t.ended = true
+		if t.evicted {
+			s.evicting--
+		}
 		if t.hostCounted {
-			if n := s.perHost[t.host] - 1; n > 0 {
-				s.perHost[t.host] = n
-			} else {
-				delete(s.perHost, t.host)
-			}
+			s.countClientLocked(t.host, t.network, -1)
 		}
 		s.mu.Unlock()
 	})
+}
+
+// closedAfterHandshake reports whether a connection that ended before
+// acceptLoop received it had nevertheless completed its handshake: the client
+// closed it with an application error, which QUIC carries only in a 1-RTT
+// packet (RFC 9000 section 10.2.3), and the server reads 1-RTT packets only
+// after the client's Finished. go-iroh clients close this way as soon as they
+// have their report, which can be before acceptLoop runs.
+func closedAfterHandshake(cause error) bool {
+	var ae *quic.ApplicationError
+	return errors.As(cause, &ae) && ae.Remote
 }
 
 // connContext admits or refuses a new connection attempt and starts tracking
 // it. Unless the attempt came back through a Retry, its client address may be
 // spoofed, so it counts only toward MaxConns and the handshakes in progress
 // (from RetryAbove on, verifySourceAddress makes attempts pass a Retry); it
-// counts toward its host's MaxConnsPerHost once the handshake has completed,
-// which proves the address (admitHost). Otherwise a party spoofing a victim's
-// address could use up the victim's per-host slots.
+// counts toward its host's MaxConnsPerHost and its network's
+// MaxConnsPerNetwork once the handshake has completed, which proves the
+// address (admitClient). Otherwise a party spoofing a victim's address could
+// use up the victim's per-host slots.
 func (s *Server) connContext(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
-	host, hasHost := hostKey(info.RemoteAddr)
-	countHost := hasHost && info.AddrVerified && s.cfg.MaxConnsPerHost > 0
+	host, network, hasHost := clientKeys(info.RemoteAddr)
+	countHost := hasHost && info.AddrVerified && s.perClientBounds()
 	s.mu.Lock()
-	switch {
-	case s.closed:
+	if s.closed {
 		s.mu.Unlock()
 		return nil, ErrServerClosed
-	case s.conns >= s.cfg.MaxConns:
-		s.mu.Unlock()
-		s.m.refused.Add(1)
-		return nil, errTooManyConns
-	case countHost && s.perHost[host] >= s.cfg.MaxConnsPerHost:
+	}
+	if countHost && s.clientFullLocked(host, network) {
 		s.mu.Unlock()
 		s.m.refused.Add(1)
 		return nil, errTooManyHost
 	}
+	if s.conns-s.evicting >= s.cfg.MaxConns && !s.evictOldestLocked(time.Now()) {
+		s.mu.Unlock()
+		s.m.refused.Add(1)
+		return nil, errTooManyConns
+	}
 	s.conns++
 	if countHost {
-		s.perHost[host]++
+		s.countClientLocked(host, network, 1)
 	}
 	s.mu.Unlock()
 
-	t := &tracker{s: s, host: host, hasHost: hasHost, hostCounted: countHost}
+	t := &tracker{s: s, host: host, network: network, hasHost: hasHost, hostCounted: countHost}
 	t.handshaking.Store(true)
 	s.handshakes.Add(1)
 	ctx = context.WithValue(ctx, trackerKey{}, t)
-	context.AfterFunc(ctx, t.end)
+	context.AfterFunc(ctx, func() { t.end(context.Cause(ctx)) })
 	return ctx, nil
 }
 
-// admitHost counts a connection whose handshake has completed toward its
-// host's MaxConnsPerHost and reports whether the host is within it.
-func (s *Server) admitHost(t *tracker) bool {
-	if !t.hasHost || s.cfg.MaxConnsPerHost <= 0 {
+// evictOldestLocked closes the oldest established connection to give its
+// slot to a new attempt, provided that connection has been established for at
+// least evictAfter and fewer than maxEvicting evicted connections are still
+// closing. The evicted connection keeps counting toward conns until it ends;
+// s.evicting offsets it. It reports whether a connection was evicted. s.mu
+// must be held.
+func (s *Server) evictOldestLocked(now time.Time) bool {
+	if s.evicting >= maxEvicting {
+		return false
+	}
+	front := s.byAge.Front()
+	for front != nil && front.Value.(*established).t.ended {
+		// Ended, and its slot released, but not yet removed by track's
+		// clean-up, which runs separately.
+		next := front.Next()
+		s.byAge.Remove(front)
+		front.Value.(*established).elem = nil
+		front = next
+	}
+	if front == nil {
+		return false
+	}
+	e := front.Value.(*established)
+	if now.Sub(e.since) < s.evictAfter {
+		return false
+	}
+	s.byAge.Remove(front)
+	e.elem = nil
+	e.stop()
+	e.t.evicted = true
+	s.evicting++
+	s.m.evicted.Add(1)
+	go e.conn.CloseWithError(CloseCode, CloseReason)
+	return true
+}
+
+// admitClient counts a connection whose handshake has completed toward its
+// host's MaxConnsPerHost and its network's MaxConnsPerNetwork, and reports
+// whether both are within their bounds.
+func (s *Server) admitClient(t *tracker) bool {
+	if !t.hasHost || !s.perClientBounds() {
 		return true
 	}
 	s.mu.Lock()
@@ -443,10 +584,10 @@ func (s *Server) admitHost(t *tracker) bool {
 	if t.hostCounted || t.ended {
 		return true
 	}
-	if s.perHost[t.host] >= s.cfg.MaxConnsPerHost {
+	if s.clientFullLocked(t.host, t.network) {
 		return false
 	}
-	s.perHost[t.host]++
+	s.countClientLocked(t.host, t.network, 1)
 	t.hostCounted = true
 	return true
 }
@@ -459,43 +600,51 @@ func (s *Server) acceptLoop() {
 			return
 		}
 		t, ok := c.Context().Value(trackerKey{}).(*tracker)
-		if ok {
-			t.handshakeDone()
-			if !s.admitHost(t) {
-				s.m.refused.Add(1)
-				go c.CloseWithError(BusyCode, BusyReason)
-				continue
-			}
+		if !ok {
+			// Every connection passes connContext; this is unreachable.
+			go c.CloseWithError(BusyCode, BusyReason)
+			continue
+		}
+		t.handshakeDone()
+		if !s.admitClient(t) {
+			s.m.refused.Add(1)
+			go c.CloseWithError(BusyCode, BusyReason)
+			continue
 		}
 		s.m.accepted.Add(1)
-		s.track(c)
+		s.track(c, t)
 	}
 }
 
 // track keeps an established connection until it ends, closing it when its
-// lifetime runs out.
-func (s *Server) track(c *quic.Conn) {
-	stop := func() {}
+// lifetime runs out, and makes it a candidate for eviction.
+func (s *Server) track(c *quic.Conn, t *tracker) {
+	e := &established{conn: c, t: t, since: time.Now(), stop: func() {}}
 	if s.cfg.MaxLifetime > 0 {
 		timer := time.AfterFunc(s.cfg.MaxLifetime, func() {
 			s.m.lifetimeClosed.Add(1)
 			_ = c.CloseWithError(CloseCode, CloseReason)
 		})
-		stop = func() { timer.Stop() }
+		e.stop = func() { timer.Stop() }
 	}
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || t.ended {
 		s.mu.Unlock()
-		stop()
+		e.stop()
 		_ = c.CloseWithError(CloseCode, CloseReason)
 		return
 	}
-	s.open[c] = stop
+	s.open[c] = e
+	e.elem = s.byAge.PushBack(e)
 	s.mu.Unlock()
 	context.AfterFunc(c.Context(), func() {
-		stop()
+		e.stop()
 		s.mu.Lock()
 		delete(s.open, c)
+		if e.elem != nil {
+			s.byAge.Remove(e.elem)
+			e.elem = nil
+		}
 		s.mu.Unlock()
 	})
 }
