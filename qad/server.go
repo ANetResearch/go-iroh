@@ -19,7 +19,13 @@
 // progress, above which a client must first prove its address with a QUIC
 // Retry. When every connection slot is taken, a new client takes over the slot
 // of the oldest connection that has had its report, so that holding
-// connections open cannot deny the service to others.
+// connections open cannot deny the service to others; only an attempt whose
+// address is proven, by a Retry or by a completed handshake, may take over a
+// slot. The per-host and per-network bounds work the same way: a proven
+// attempt from a host or network at its bound takes over the slot of that
+// host's or network's oldest connection that has had its report, so that a
+// few addresses of a shared network cannot deny the service to the rest of
+// it.
 //
 // The server logs nothing. It keeps counters only ([Server.Snapshot]) and
 // never records a client address beyond the lifetime of its connection.
@@ -100,20 +106,27 @@ type Config struct {
 	GetCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 
 	// MaxConns bounds the connections open at once, handshakes included.
-	// At the bound, a new connection attempt takes over the slot of the
-	// oldest connection that has been established for at least two seconds,
-	// and so has had its report; that connection is closed with
-	// [CloseCode]. If no connection qualifies, the attempt is refused. 0
-	// means [DefaultMaxConns].
+	// At the bound, an attempt must first prove its address with a Retry;
+	// a proven attempt then takes over the slot of the oldest connection
+	// that has been established for at least two seconds, and so has had
+	// its report; that connection is closed with [CloseCode]. If no
+	// connection qualifies, the attempt is refused. An attempt whose address
+	// is not proven never closes another connection, so spoofed Initials
+	// cannot evict anyone. 0 means [DefaultMaxConns].
 	MaxConns int
 	// MaxConnsPerHost bounds the connections open at once from one client
-	// host: one IPv4 address or one IPv6 /64. 0 means
-	// [DefaultMaxConnsPerHost]; negative disables the bound.
+	// host: one IPv4 address or one IPv6 /64. At the bound, a proven attempt
+	// from that host takes over the slot of the host's oldest connection
+	// that has had its report, as at MaxConns; if none qualifies, it is
+	// refused. 0 means [DefaultMaxConnsPerHost]; negative disables the
+	// bound.
 	MaxConnsPerHost int
 	// MaxConnsPerNetwork bounds the connections open at once from one client
 	// network: one IPv4 /24 or one IPv6 /48, the smallest block that is
-	// commonly assigned to a single customer. 0 means
-	// [DefaultMaxConnsPerNetwork]; negative disables the bound.
+	// commonly assigned to a single customer. At the bound, a proven attempt
+	// from that network takes over the slot of the network's oldest
+	// connection that has had its report; if none qualifies, it is refused.
+	// 0 means [DefaultMaxConnsPerNetwork]; negative disables the bound.
 	MaxConnsPerNetwork int
 	// MaxLifetime is how long a connection may stay open; the server then
 	// closes it with [CloseCode]. go-iroh clients close a QAD connection as
@@ -189,18 +202,27 @@ type Server struct {
 	evictAfter time.Duration               // defaultEvictAfter; tests shorten it
 	handshakes atomic.Int64                // handshakes in progress
 
+	// prefixAge holds, per client host and network, the established
+	// connections counted toward that prefix (tracker.hostCounted), oldest
+	// first; a prefix without one has no entry.
+	prefixAge map[netip.Prefix]*list.List
+
 	m serverMetrics
 }
 
 // established is an established connection: its tracker, when its
-// handshake completed, how to stop its lifetime timer, and its place in
-// Server.byAge (nil once evicted).
+// handshake completed, how to stop its lifetime timer, and its places in
+// Server.byAge and in the age lists of its host and network
+// (Server.prefixAge), each nil when it is not in that list (evicted, ended,
+// or not counted toward its prefixes).
 type established struct {
-	conn  *quic.Conn
-	t     *tracker
-	since time.Time
-	stop  func()
-	elem  *list.Element
+	conn     *quic.Conn
+	t        *tracker
+	since    time.Time
+	stop     func()
+	elem     *list.Element
+	hostElem *list.Element
+	netElem  *list.Element
 }
 
 type serverMetrics struct {
@@ -249,6 +271,7 @@ func serve(pc net.PacketConn, cfg Config, ownsPC bool) (*Server, error) {
 		pc:         pc,
 		ownsPC:     ownsPC,
 		perPrefix:  make(map[netip.Prefix]int),
+		prefixAge:  make(map[netip.Prefix]*list.List),
 		open:       make(map[*quic.Conn]*established),
 		evictAfter: defaultEvictAfter,
 	}
@@ -416,18 +439,23 @@ func (s *Server) perClientBounds() bool {
 }
 
 // verifySourceAddress asks for a Retry when too many handshakes are in
-// progress, and when the source's host or network is already at its bound. It
-// runs before connContext for attempts without a valid token. In the second
-// case the attempt that returns through the Retry has a proven address and is
-// refused in connContext, before the server does any TLS work for it.
+// progress, when every connection slot is taken, and when the source's host
+// or network is already at its bound. It runs before connContext for
+// attempts without a valid token. In the last two cases only the attempt
+// that returns through the Retry, with a proven address, may take over the
+// slot of an older connection in connContext, and if none qualifies it is
+// refused there before the server does any TLS work for it.
 func (s *Server) verifySourceAddress(addr net.Addr) bool {
 	retry := s.cfg.RetryAbove < 0 || s.handshakes.Load() >= int64(s.cfg.RetryAbove)
-	if !retry && s.perClientBounds() {
-		if host, network, ok := clientKeys(addr); ok {
-			s.mu.Lock()
-			retry = s.clientFullLocked(host, network)
-			s.mu.Unlock()
+	if !retry {
+		s.mu.Lock()
+		retry = s.conns-s.evicting >= s.cfg.MaxConns
+		if !retry && s.perClientBounds() {
+			if host, network, ok := clientKeys(addr); ok {
+				retry = s.clientFullLocked(host, network)
+			}
 		}
+		s.mu.Unlock()
 	}
 	if retry {
 		s.m.retries.Add(1)
@@ -504,6 +532,13 @@ func closedAfterHandshake(cause error) bool {
 // MaxConnsPerNetwork once the handshake has completed, which proves the
 // address (admitClient). Otherwise a party spoofing a victim's address could
 // use up the victim's per-host slots.
+//
+// Only an attempt with a proven address takes over the slot of an older
+// connection: at its host's or network's bound, the slot of that prefix's
+// oldest connection that has had its report; at MaxConns, the slot of the
+// oldest such connection of all. An unproven attempt at MaxConns is refused
+// (verifySourceAddress normally sends it through a Retry first), so that a
+// spoofed Initial cannot close a connection.
 func (s *Server) connContext(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
 	host, network, hasHost := clientKeys(info.RemoteAddr)
 	countHost := hasHost && info.AddrVerified && s.perClientBounds()
@@ -512,12 +547,13 @@ func (s *Server) connContext(ctx context.Context, info *quic.ClientInfo) (contex
 		s.mu.Unlock()
 		return nil, ErrServerClosed
 	}
-	if countHost && s.clientFullLocked(host, network) {
+	now := time.Now()
+	if countHost && s.clientFullLocked(host, network) && !s.evictForClientLocked(host, network, now) {
 		s.mu.Unlock()
 		s.m.refused.Add(1)
 		return nil, errTooManyHost
 	}
-	if s.conns-s.evicting >= s.cfg.MaxConns && !s.evictOldestLocked(time.Now()) {
+	if s.conns-s.evicting >= s.cfg.MaxConns && (!info.AddrVerified || !s.evictOldestLocked(now)) {
 		s.mu.Unlock()
 		s.m.refused.Add(1)
 		return nil, errTooManyConns
@@ -539,20 +575,47 @@ func (s *Server) connContext(ctx context.Context, info *quic.ClientInfo) (contex
 // evictOldestLocked closes the oldest established connection to give its
 // slot to a new attempt, provided that connection has been established for at
 // least evictAfter and fewer than maxEvicting evicted connections are still
-// closing. The evicted connection keeps counting toward conns until it ends;
-// s.evicting offsets it. It reports whether a connection was evicted. s.mu
-// must be held.
+// closing. It reports whether a connection was evicted. s.mu must be held.
 func (s *Server) evictOldestLocked(now time.Time) bool {
-	if s.evicting >= maxEvicting {
+	return s.evictFromLocked(&s.byAge, now)
+}
+
+// evictForClientLocked makes room for one more connection from host and its
+// network, both proven: at the host's bound it evicts the host's oldest
+// connection that may be evicted, which also leaves room in the network; at
+// the network's bound, the network's oldest. It reports whether there is
+// room now. s.mu must be held.
+func (s *Server) evictForClientLocked(host, network netip.Prefix, now time.Time) bool {
+	if s.cfg.MaxConnsPerHost > 0 && s.perPrefix[host] >= s.cfg.MaxConnsPerHost {
+		if !s.evictFromLocked(s.prefixAge[host], now) {
+			return false
+		}
+	}
+	if s.cfg.MaxConnsPerNetwork > 0 && s.perPrefix[network] >= s.cfg.MaxConnsPerNetwork {
+		if !s.evictFromLocked(s.prefixAge[network], now) {
+			return false
+		}
+	}
+	return !s.clientFullLocked(host, network)
+}
+
+// evictFromLocked closes the oldest connection of the age list l (byAge, or
+// a prefix's list) to give its slot to a new attempt, under the conditions
+// of evictOldestLocked. Entries of connections that have already ended are
+// dropped on the way. The evicted connection keeps counting toward conns
+// until it ends, offset by s.evicting; it stops counting toward its host and
+// network at once, so that the new attempt can take its place there. s.mu
+// must be held.
+func (s *Server) evictFromLocked(l *list.List, now time.Time) bool {
+	if l == nil || s.evicting >= maxEvicting {
 		return false
 	}
-	front := s.byAge.Front()
+	front := l.Front()
 	for front != nil && front.Value.(*established).t.ended {
 		// Ended, and its slot released, but not yet removed by track's
 		// clean-up, which runs separately.
 		next := front.Next()
-		s.byAge.Remove(front)
-		front.Value.(*established).elem = nil
+		s.unlinkLocked(front.Value.(*established))
 		front = next
 	}
 	if front == nil {
@@ -562,19 +625,71 @@ func (s *Server) evictOldestLocked(now time.Time) bool {
 	if now.Sub(e.since) < s.evictAfter {
 		return false
 	}
-	s.byAge.Remove(front)
-	e.elem = nil
+	s.unlinkLocked(e)
 	e.stop()
 	e.t.evicted = true
+	if e.t.hostCounted {
+		s.countClientLocked(e.t.host, e.t.network, -1)
+		e.t.hostCounted = false
+	}
 	s.evicting++
 	s.m.evicted.Add(1)
 	go e.conn.CloseWithError(CloseCode, CloseReason)
 	return true
 }
 
+// linkLocked puts an established connection at the end of the age lists it
+// belongs to. s.mu must be held.
+func (s *Server) linkLocked(e *established) {
+	e.elem = s.byAge.PushBack(e)
+	if !e.t.hostCounted {
+		return
+	}
+	for _, p := range [2]netip.Prefix{e.t.host, e.t.network} {
+		l := s.prefixAge[p]
+		if l == nil {
+			l = list.New()
+			s.prefixAge[p] = l
+		}
+		if p == e.t.host {
+			e.hostElem = l.PushBack(e)
+		} else {
+			e.netElem = l.PushBack(e)
+		}
+	}
+}
+
+// unlinkLocked removes an established connection from every age list it is
+// in, and drops a prefix's list once it is empty. It is idempotent. s.mu must
+// be held.
+func (s *Server) unlinkLocked(e *established) {
+	if e.elem != nil {
+		s.byAge.Remove(e.elem)
+		e.elem = nil
+	}
+	for _, x := range [2]struct {
+		p    netip.Prefix
+		elem **list.Element
+	}{{e.t.host, &e.hostElem}, {e.t.network, &e.netElem}} {
+		if *x.elem == nil {
+			continue
+		}
+		if l := s.prefixAge[x.p]; l != nil {
+			l.Remove(*x.elem)
+			if l.Len() == 0 {
+				delete(s.prefixAge, x.p)
+			}
+		}
+		*x.elem = nil
+	}
+}
+
 // admitClient counts a connection whose handshake has completed toward its
 // host's MaxConnsPerHost and its network's MaxConnsPerNetwork, and reports
-// whether both are within their bounds.
+// whether both are within their bounds. The completed handshake proves the
+// client's address, so at a bound the connection takes over the slot of its
+// host's or network's oldest connection that has had its report, if there is
+// one (evictForClientLocked).
 func (s *Server) admitClient(t *tracker) bool {
 	if !t.hasHost || !s.perClientBounds() {
 		return true
@@ -584,7 +699,7 @@ func (s *Server) admitClient(t *tracker) bool {
 	if t.hostCounted || t.ended {
 		return true
 	}
-	if s.clientFullLocked(t.host, t.network) {
+	if s.clientFullLocked(t.host, t.network) && !s.evictForClientLocked(t.host, t.network, time.Now()) {
 		return false
 	}
 	s.countClientLocked(t.host, t.network, 1)
@@ -635,16 +750,13 @@ func (s *Server) track(c *quic.Conn, t *tracker) {
 		return
 	}
 	s.open[c] = e
-	e.elem = s.byAge.PushBack(e)
+	s.linkLocked(e)
 	s.mu.Unlock()
 	context.AfterFunc(c.Context(), func() {
 		e.stop()
 		s.mu.Lock()
 		delete(s.open, c)
-		if e.elem != nil {
-			s.byAge.Remove(e.elem)
-			e.elem = nil
-		}
+		s.unlinkLocked(e)
 		s.mu.Unlock()
 	})
 }
