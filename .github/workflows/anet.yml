@@ -68,9 +68,11 @@ jobs:
         run: go build ./...
       - name: Tests with the race detector
         run: go test -race -count=1 -timeout 30m ./...
-      - name: Long transfers without the race detector
-        # TestKeyUpdateOneGiB (R8) skips itself under -race.
-        run: go test -count=1 -timeout 15m -run 'TestKeyUpdateOneGiB|TestLossDial' ./iroh
+      - name: Timing and long-transfer tests without the race detector
+        # TestKeyUpdateOneGiB (R8) skips itself under -race, and
+        # TestRelayPathRetirement enforces the F10 5 s black-hole bound only
+        # without it.
+        run: go test -count=1 -timeout 15m -run 'TestKeyUpdateOneGiB|TestLossDial|TestRelayPathRetirement' ./iroh
 
   lab:
     # The netbench namespace lab needs password-less sudo for ip, iptables
