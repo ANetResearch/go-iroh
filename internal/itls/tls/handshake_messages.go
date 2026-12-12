@@ -91,6 +91,7 @@ type clientHelloMsg struct {
 	supportedVersions                []uint16
 	cookie                           []byte
 	keyShares                        []keyShare
+	keyShareData                     []byte // key_share extension_data as received (go-iroh)
 	earlyData                        bool
 	pskModes                         []uint8
 	pskIdentities                    []pskIdentity
@@ -626,6 +627,7 @@ func (m *clientHelloMsg) unmarshal(data []byte) bool {
 			}
 		case extensionKeyShare:
 			// RFC 8446, Section 4.2.8
+			m.keyShareData = append([]byte(nil), extData...)
 			var clientShares cryptobyte.String
 			if !extData.ReadUint16LengthPrefixed(&clientShares) {
 				return false
@@ -2043,4 +2045,20 @@ func transcriptMsg(msg handshakeMessage, h transcriptHash) error {
 	}
 	h.Write(data)
 	return nil
+}
+
+// marshalKeyShareData returns the key_share extension_data a ClientHello
+// carrying keyShares sends (RFC 8446, Section 4.2.8), byte for byte as
+// clientHelloMsg.marshal writes it. go-iroh fork addition.
+func marshalKeyShareData(keyShares []keyShare) ([]byte, error) {
+	var b cryptobyte.Builder
+	b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
+		for _, ks := range keyShares {
+			b.AddUint16(uint16(ks.group))
+			b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
+				b.AddBytes(ks.data)
+			})
+		}
+	})
+	return b.Bytes()
 }

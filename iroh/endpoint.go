@@ -55,6 +55,11 @@ type Endpoint struct {
 	keyExchange  KeyExchangePolicy
 	sessionCache *SessionCache // nil with WithoutSessionResumption
 	noResumption bool
+	sniKnock     bool
+	// knockClock and knockName are test hooks for the SNI knock: the clock
+	// both sides use, and a client name in place of the computed knock.
+	knockClock func() time.Time
+	knockName  func(want key.EndpointID, keyShareData []byte) string
 	disableIP    bool
 	relayFirst   bool
 	verifySource func(net.Addr) bool
@@ -147,6 +152,7 @@ type config struct {
 	custom           []CustomTransport
 	proxy            func(*url.URL) (*url.URL, error)
 	noResumption     bool
+	sniKnock         bool
 }
 
 // Option configures an [Endpoint] at [Bind] time.
@@ -651,6 +657,15 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 	if c.netReportEvery == 0 {
 		c.netReportEvery = 5 * time.Minute
 	}
+	if c.sniKnock {
+		switch c.keyExchange {
+		case KeyExchangeDefault:
+			c.keyExchange = KeyExchangePQOnly
+		case KeyExchangePQOnly:
+		default:
+			return nil, errors.New("iroh: WithSNIKnock requires KeyExchangePQOnly")
+		}
+	}
 	if !c.haveKey {
 		sk, err := key.GenerateSecretKey()
 		if err != nil {
@@ -750,6 +765,7 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 		keyLogWriter: c.keyLogWriter,
 		keyExchange:  c.keyExchange,
 		noResumption: c.noResumption,
+		sniKnock:     c.sniKnock,
 		// A nil udp means there is no IP transport (relay-only bind, or the js
 		// build where bindPacketConn never returns a socket), so IP addresses
 		// must not be advertised regardless of the requested disableIP.
@@ -899,6 +915,9 @@ func (e *Endpoint) startListener() error {
 	}
 	serverTLS.KeyLogWriter = e.keyLogWriter
 	serverTLS.SessionTicketsDisabled = e.noResumption
+	if e.sniKnock {
+		e.knockServerConfig(serverTLS)
+	}
 	ln, err := e.transport.ListenEarly(serverTLS, e.quicConf)
 	if err != nil {
 		return fmt.Errorf("iroh: listen: %w", err)
@@ -1643,6 +1662,9 @@ func (e *Endpoint) connectEarly(ctx context.Context, addr netaddr.EndpointAddr, 
 		return nil, err
 	}
 	clientTLS.KeyLogWriter = e.keyLogWriter
+	if e.sniKnock {
+		e.knockClientConfig(clientTLS, addr.ID)
+	}
 
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc

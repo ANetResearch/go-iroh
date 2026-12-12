@@ -17,8 +17,11 @@ type Metrics struct {
 	AcceptsStarted   uint64
 	AcceptsAccepted  uint64
 	AcceptsFailed    uint64
-	Socket           SocketMetrics
-	NetReport        NetReportMetrics
+	// KnockRefused counts incoming ClientHellos refused for a missing or
+	// invalid SNI knock ([WithSNIKnock]).
+	KnockRefused uint64
+	Socket       SocketMetrics
+	NetReport    NetReportMetrics
 }
 
 // SocketMetrics is a snapshot of endpoint magic-socket datagram counters.
@@ -76,6 +79,7 @@ func (m Metrics) Snapshot() metrics.Snapshot {
 		"accepts_started":                             m.AcceptsStarted,
 		"accepts_accepted":                            m.AcceptsAccepted,
 		"accepts_failed":                              m.AcceptsFailed,
+		"knock_refused":                               m.KnockRefused,
 		"socket_update_direct_addrs":                  m.Socket.UpdateDirectAddrs,
 		"socket_send_ipv4":                            m.Socket.SendIPv4,
 		"socket_send_ipv6":                            m.Socket.SendIPv6,
@@ -133,6 +137,7 @@ type endpointMetrics struct {
 	netReportPortmapAttempts               atomic.Uint64
 	netReportPortmapExternalAddressUpdated atomic.Uint64
 	netReportFailed                        atomic.Uint64
+	knockRefused                           atomic.Uint64
 }
 
 func (m *endpointMetrics) snapshot(socketMetrics SocketMetrics) Metrics {
@@ -143,6 +148,7 @@ func (m *endpointMetrics) snapshot(socketMetrics SocketMetrics) Metrics {
 		AcceptsStarted:   m.acceptsStarted.Load(),
 		AcceptsAccepted:  m.acceptsAccepted.Load(),
 		AcceptsFailed:    m.acceptsFailed.Load(),
+		KnockRefused:     m.knockRefused.Load(),
 		Socket:           socketMetrics,
 		NetReport: NetReportMetrics{
 			Reports:                       m.netReportReports.Load(),

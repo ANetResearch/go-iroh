@@ -102,9 +102,12 @@ func OpenInitial(p Packet, odcid []byte, fromServer bool) (Opened, error) {
 	if len(raw) < pnOffset+4+16 {
 		return Opened{}, errors.New("qngtest: packet too short for a header-protection sample")
 	}
-	sample := raw[pnOffset+4 : pnOffset+4+16]
+	sample := append([]byte(nil), raw[pnOffset+4:pnOffset+4+16]...)
 	opener.DecryptHeader(sample, &raw[0], raw[pnOffset:pnOffset+4])
 	pnLen := int(raw[0]&0x03) + 1
+	// The mask covered four bytes, but only pnLen of them are the packet
+	// number; the rest are ciphertext and keep their original value.
+	copy(raw[pnOffset+pnLen:pnOffset+4], p.Raw[pnOffset+pnLen:pnOffset+4])
 	var pn protocol.PacketNumber
 	for _, b := range raw[pnOffset : pnOffset+pnLen] {
 		pn = pn<<8 | protocol.PacketNumber(b)

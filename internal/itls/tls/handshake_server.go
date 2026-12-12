@@ -1046,6 +1046,7 @@ func clientHelloInfo(ctx context.Context, c *Conn, clientHello *clientHelloMsg) 
 		Extensions:        clientHello.extensions,
 		Conn:              c.conn,
 		HelloRetryRequest: c.didHRR,
+		KeyShareData:      clientHello.keyShareData,
 		config:            c.config,
 		ctx:               ctx,
 	}
