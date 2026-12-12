@@ -6,6 +6,8 @@ package iroh
 
 import (
 	"context"
+	"net"
+	"net/http/httptest"
 	"net/netip"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/tmc/go-iroh/key"
 	"github.com/tmc/go-iroh/netaddr"
 	"github.com/tmc/go-iroh/relay"
+	"github.com/tmc/go-iroh/relayserver"
 )
 
 func TestRelayToDirectUpgrade(t *testing.T) {
@@ -92,4 +95,79 @@ func TestRelayToDirectUpgrade(t *testing.T) {
 		t.Logf("path: relayed=%v addr=%v validated=%v selected=%v", p.Relayed, p.Addr, p.Validated, p.Selected)
 	}
 	t.Fatal("relay-only connection never migrated to a selected direct path")
+}
+
+// An idle connection that has moved to a direct path must stay there. The
+// QNT migration fallback judged the direct route dead after 5 s without a
+// received packet, which is exactly the default keep-alive interval: every
+// idle period sent the connection back to the relay, the relay carried all
+// later traffic, and Paths kept reporting the direct path as selected.
+func TestRelayToDirectSurvivesIdle(t *testing.T) {
+	if testing.Short() {
+		t.Skip("idles for 13 s")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	rs := relayserver.New()
+	ts := httptest.NewServer(rs)
+	defer ts.Close()
+	relayURL, err := netaddr.ParseRelayURL(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode := relay.ModeCustom(relay.MapFromURLs(relayURL))
+	const alpn = "upgrade-idle-test/0"
+	loopback := WithBindAddr(netip.MustParseAddrPort("127.0.0.1:0"))
+
+	server, err := Bind(ctx, WithALPNs(alpn), WithRelayMode(mode), loopback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Shutdown(ctx)
+	client, err := Bind(ctx, WithRelayMode(mode), loopback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Shutdown(ctx)
+	if err := server.Online(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Online(ctx); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		conn, err := server.Accept(ctx)
+		if err != nil {
+			return
+		}
+		<-conn.Context().Done()
+	}()
+
+	conn, err := client.Connect(ctx, netaddr.NewEndpointAddr(server.ID()).WithRelayURL(relayURL), alpn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseWithError(0, "")
+	direct := func() bool {
+		ra, ok := conn.RemoteAddr().(*net.UDPAddr)
+		return ok && ra.AddrPort().Addr().Unmap() == netip.MustParseAddr("127.0.0.1")
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for !direct() {
+		if time.Now().After(deadline) {
+			t.Fatal("connection never moved its traffic to the direct path")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// Let the migration settle, then idle for more than one keep-alive interval.
+	time.Sleep(500 * time.Millisecond)
+	before := rs.Snapshot()["datagrams_forwarded"]
+	time.Sleep(2*HeartbeatInterval + 3*time.Second)
+	if !direct() {
+		t.Fatalf("idle connection fell back to the relay: remote address %v", conn.RemoteAddr())
+	}
+	if n := rs.Snapshot()["datagrams_forwarded"] - before; n != 0 {
+		t.Fatalf("relay forwarded %d datagrams of an idle direct connection", n)
+	}
 }

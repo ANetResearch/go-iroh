@@ -550,6 +550,15 @@ func (c *Conn) qntMigrationFallbackDeadline() monotime.Time {
 		return 0
 	}
 	threshold := max(5*time.Second, c.rttStats.PTO(true)*3)
+	if c.config.KeepAlivePeriod > 0 && c.keepAliveInterval > 0 {
+		// An idle connection hears nothing until its keep-alive PING, sent one
+		// keep-alive interval after the last packet received, is answered.
+		// Silence shorter than that says nothing about the route; judging it
+		// dead earlier sends an idle connection back to the relay on every
+		// keep-alive cycle.
+		keepAlive := max(c.keepAliveInterval, c.rttStats.PTO(true)*3/2)
+		threshold = max(threshold, keepAlive+c.rttStats.PTO(true)*3)
+	}
 	return c.lastPacketReceivedTime.Add(threshold)
 }
 
