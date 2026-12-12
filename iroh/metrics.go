@@ -20,6 +20,9 @@ type Metrics struct {
 	// KnockRefused counts incoming ClientHellos refused for a missing or
 	// invalid SNI knock ([WithSNIKnock]).
 	KnockRefused uint64
+	// KnockReplayed counts incoming ClientHellos with a valid knock refused
+	// because the same key share was seen before (a replay).
+	KnockReplayed uint64
 	// RelayPathsRetired counts connections whose relay path was retired
 	// after a stable direct route, RelayPathsReopened the returns to a
 	// retired relay path ([WithRetireRelayPathAfter]).
@@ -88,6 +91,7 @@ func (m Metrics) Snapshot() metrics.Snapshot {
 		"accepts_accepted":                            m.AcceptsAccepted,
 		"accepts_failed":                              m.AcceptsFailed,
 		"knock_refused":                               m.KnockRefused,
+		"knock_replayed":                              m.KnockReplayed,
 		"relay_paths_retired":                         m.RelayPathsRetired,
 		"relay_paths_reopened":                        m.RelayPathsReopened,
 		"socket_update_direct_addrs":                  m.Socket.UpdateDirectAddrs,
@@ -149,6 +153,7 @@ type endpointMetrics struct {
 	netReportPortmapExternalAddressUpdated atomic.Uint64
 	netReportFailed                        atomic.Uint64
 	knockRefused                           atomic.Uint64
+	knockReplayed                          atomic.Uint64
 	relayPathsRetired                      atomic.Uint64
 	relayPathsReopened                     atomic.Uint64
 }
@@ -162,6 +167,7 @@ func (m *endpointMetrics) snapshot(socketMetrics SocketMetrics) Metrics {
 		AcceptsAccepted:    m.acceptsAccepted.Load(),
 		AcceptsFailed:      m.acceptsFailed.Load(),
 		KnockRefused:       m.knockRefused.Load(),
+		KnockReplayed:      m.knockReplayed.Load(),
 		RelayPathsRetired:  m.relayPathsRetired.Load(),
 		RelayPathsReopened: m.relayPathsReopened.Load(),
 		Socket:             socketMetrics,

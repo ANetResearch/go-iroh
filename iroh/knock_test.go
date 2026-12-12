@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
+	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -349,5 +352,132 @@ func TestSNIKnockClockSkew(t *testing.T) {
 	if conn, err := p.client.Connect(dctx, p.addr(), p.alpn); err == nil {
 		conn.CloseWithError(0, "")
 		t.Fatal("dial two hours ahead succeeded")
+	}
+}
+
+// TestKnockReplayCache checks the replay cache: a key share is refused while
+// its knock is valid, accepted again once that knock expired, and the oldest
+// entry gives way when the cache is full.
+func TestKnockReplayCache(t *testing.T) {
+	const hour = 490896
+	start := time.Unix(hour*3600+10, 0)
+	c := newKnockReplayCache(3)
+	ks := func(i byte) []byte { return append(knock1KeyShare(), i) }
+	if !c.admit(ks(0), hour, start) {
+		t.Fatal("first use refused")
+	}
+	if c.admit(ks(0), hour, start.Add(time.Minute)) {
+		t.Fatal("replay within the hour accepted")
+	}
+	// Valid until the end of hour+1, so refused until then.
+	if c.admit(ks(0), hour, time.Unix((hour+2)*3600-1, 0)) {
+		t.Fatal("replay in the last second of the validity window accepted")
+	}
+	if !c.admit(ks(0), hour+1, time.Unix((hour+2)*3600, 0)) {
+		t.Fatal("key share refused after its knock expired")
+	}
+	if c.len() != 1 {
+		t.Fatalf("%d entries after expiry, want 1", c.len())
+	}
+	// Capacity: the oldest entry gives way.
+	now := time.Unix((hour+2)*3600+5, 0)
+	for i := byte(1); i <= 3; i++ {
+		if !c.admit(ks(i), hour+2, now) {
+			t.Fatalf("key share %d refused", i)
+		}
+	}
+	if c.len() != 3 {
+		t.Fatalf("%d entries, want the capacity 3", c.len())
+	}
+	if !c.admit(ks(0), hour+2, now) {
+		t.Fatal("evicted key share still refused")
+	}
+	if c.admit(ks(3), hour+2, now) {
+		t.Fatal("recent key share forgotten")
+	}
+}
+
+// TestSNIKnockRefusesReplayedClientHello replays a captured ClientHello, key
+// share and knock included, in new Initial packets under a new destination
+// connection ID, as an on-path observer can (Initial keys are public). The
+// endpoint that accepted it once answers only with an Initial
+// CONNECTION_CLOSE. As a control, another endpoint with the same key and a
+// fresh cache answers the same packets with its server flight.
+func TestSNIKnockRefusesReplayedClientHello(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	sk, _ := key.GenerateSecretKey()
+	p := newProxiedPair(t, ctx,
+		[]Option{WithSecretKey(sk), WithSNIKnock(), WithoutSessionResumption()},
+		[]Option{WithSNIKnock(), WithoutSessionResumption()})
+	p.echo(ctx, t).CloseWithError(0, "")
+	captured := p.proxy.datagrams() // drains the capture
+	conns, _ := openedInitials(t, captured)
+	if len(conns) != 1 {
+		t.Fatalf("captured %d connections", len(conns))
+	}
+	hello := conns[0].clientHello()
+	var scid []byte
+	for _, d := range captured {
+		if pk := qngtest.Packets(d.data); d.fromClient && len(pk) > 0 && pk[0].Type == qngtest.TypeInitial {
+			scid = pk[0].SCID
+			break
+		}
+	}
+
+	twin, err := Bind(ctx, WithSecretKey(sk), WithSNIKnock(), WithoutSessionResumption(),
+		WithALPNs(p.alpn), WithBindAddr(netip.MustParseAddrPort("127.0.0.1:0")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer twin.Shutdown(context.Background())
+
+	replay := func(target netip.AddrPort) (types map[string]int, crypto, closed bool) {
+		dcid := make([]byte, 8)
+		rand.Read(dcid)
+		c, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:0")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		for _, pkt := range qngtest.ClientInitials(dcid, scid, hello) {
+			if _, err := c.WriteToUDPAddrPort(pkt, target); err != nil {
+				t.Fatal(err)
+			}
+		}
+		types = make(map[string]int)
+		buf := make([]byte, 65536)
+		c.SetReadDeadline(time.Now().Add(time.Second))
+		for {
+			n, _, err := c.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return types, crypto, closed
+			}
+			for _, pk := range qngtest.Packets(buf[:n]) {
+				types[pk.Type]++
+				if pk.Type != qngtest.TypeInitial {
+					continue
+				}
+				o, err := qngtest.OpenInitial(pk, dcid, true)
+				if err != nil {
+					t.Fatalf("open the answer: %v", err)
+				}
+				crypto = crypto || len(o.Crypto) > 0
+				closed = closed || o.HasClose
+			}
+		}
+	}
+
+	types, crypto, _ := replay(twin.LocalAddr())
+	if !crypto || types[qngtest.TypeHandshake] == 0 {
+		t.Fatalf("control: the replay drew no server flight from a fresh endpoint (%v); the test replays nothing", types)
+	}
+	before := p.server.Metrics().KnockReplayed
+	types, crypto, closed := replay(p.server.LocalAddr())
+	if crypto || types[qngtest.TypeHandshake] != 0 || !closed {
+		t.Fatalf("replay answered with %v, CRYPTO %v, close %v; want only an Initial close", types, crypto, closed)
+	}
+	if p.server.Metrics().KnockReplayed != before+1 {
+		t.Fatal("replay not counted")
 	}
 }

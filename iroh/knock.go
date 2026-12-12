@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	tls "github.com/tmc/go-iroh/internal/itls/tls"
@@ -25,9 +26,11 @@ import (
 // current and the two adjacent hours before it sends anything; a ClientHello
 // without the knock is refused with a TLS alert, so the server flight, which
 // carries the endpoint's key, is never sent. A knock copied into another
-// ClientHello does not match that ClientHello's key share; replaying the key
-// share as well leaves the copier without its private part, so the server
-// flight stays unreadable to it.
+// ClientHello does not match that ClientHello's key share. A whole
+// ClientHello replayed, key share included, is refused too while its knock
+// is valid (knockReplayCache); were it not, the server flight would still be
+// unreadable to the replaying party, which lacks the key share's private
+// part.
 const (
 	knockLabel  = "anet/1 sni"
 	knockSuffix = ".anet.invalid"
@@ -66,24 +69,114 @@ func knockHour(t time.Time) int64 {
 // hour of now or an adjacent hour, and whether the key shares let the
 // handshake proceed without a HelloRetryRequest.
 func knockValid(self key.EndpointID, name string, keyShareData []byte, now time.Time) bool {
+	_, ok := knockMatch(self, name, keyShareData, now)
+	return ok
+}
+
+// knockMatch is knockValid that also returns the hour the knock was made
+// for.
+func knockMatch(self key.EndpointID, name string, keyShareData []byte, now time.Time) (int64, bool) {
 	if len(name) != knockChars+len(knockSuffix) || !strings.HasSuffix(name, knockSuffix) {
-		return false
+		return 0, false
 	}
 	// A HelloRetryRequest would let the client send a second ClientHello with
 	// a key share of its choice under the same, already accepted name. The
 	// knock policy offers one group, so the first ClientHello must carry its
 	// share.
 	if !keySharesInclude(keyShareData, tls.X25519MLKEM768) {
-		return false
+		return 0, false
 	}
 	h := knockHour(now)
-	ok := false
+	matched, ok := int64(0), false
 	for _, hour := range []int64{h - 1, h, h + 1} {
 		if hmac.Equal([]byte(name), []byte(KnockServerName(self, hour, keyShareData))) {
-			ok = true
+			matched, ok = hour, true
 		}
 	}
-	return ok
+	return matched, ok
+}
+
+// knockReplayCapacity bounds the key shares a knock replay cache remembers:
+// 16,384 entries, about 1.5 MiB at most.
+const knockReplayCapacity = 16384
+
+// knockReplayCache remembers SHA-256 of the key share of every ClientHello
+// whose knock was accepted, until that knock expires, and refuses a second
+// ClientHello with the same key share. An honest client draws a fresh key
+// share for every ClientHello, so only a replay of a captured ClientHello
+// repeats one: without the cache it would earn a ServerHello, confirming the
+// responder behind another address, and an ML-KEM encapsulation and a
+// signature per replay.
+//
+// When full, the oldest entry gives way. Filling the cache takes valid
+// knocks, which only a party holding the endpoint ID can make; such a party
+// can complete a handshake anyway. The cache lives in memory, so a restart
+// forgets it.
+type knockReplayCache struct {
+	mu    sync.Mutex
+	max   int
+	seen  map[[32]byte]int64 // key-share hash -> unix second the knock expires
+	queue []knockReplayEntry // insertion order, from head
+	head  int
+}
+
+type knockReplayEntry struct {
+	hash    [32]byte
+	expires int64
+}
+
+func newKnockReplayCache(max int) *knockReplayCache {
+	return &knockReplayCache{max: max, seen: make(map[[32]byte]int64)}
+}
+
+// admit records the key share whose knock for hour was accepted at now, and
+// reports false if an unexpired entry for it exists: a replay. A knock for
+// hour is accepted until the end of hour+1.
+func (c *knockReplayCache) admit(keyShareData []byte, hour int64, now time.Time) bool {
+	h := sha256.Sum256(keyShareData)
+	expires := (hour + 2) * 3600
+	t := now.Unix()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.expire(t)
+	if exp, ok := c.seen[h]; ok && exp > t {
+		return false
+	}
+	for len(c.seen) >= c.max && c.head < len(c.queue) {
+		c.popHead()
+	}
+	c.seen[h] = expires
+	c.queue = append(c.queue, knockReplayEntry{hash: h, expires: expires})
+	return true
+}
+
+// expire drops expired entries from the head of the queue.
+func (c *knockReplayCache) expire(now int64) {
+	for c.head < len(c.queue) && c.queue[c.head].expires <= now {
+		c.popHead()
+	}
+	if c.head > 0 && c.head >= len(c.queue)/2 {
+		n := copy(c.queue, c.queue[c.head:])
+		clear(c.queue[n:])
+		c.queue = c.queue[:n]
+		c.head = 0
+	}
+}
+
+func (c *knockReplayCache) popHead() {
+	e := c.queue[c.head]
+	c.head++
+	// A key share seen again after its entry expired has a newer entry
+	// further back; leave that one.
+	if exp, ok := c.seen[e.hash]; ok && exp == e.expires {
+		delete(c.seen, e.hash)
+	}
+}
+
+func (c *knockReplayCache) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.seen)
 }
 
 // keySharesInclude reports whether key_share extension_data holds a
@@ -139,8 +232,14 @@ func WithSNIKnock() Option {
 func (e *Endpoint) knockServerConfig(conf *tls.Config) {
 	self := e.ID()
 	conf.GetConfigForClient = func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
-		if !knockValid(self, chi.ServerName, chi.KeyShareData, e.knockNow()) {
+		now := e.knockNow()
+		hour, ok := knockMatch(self, chi.ServerName, chi.KeyShareData, now)
+		if !ok {
 			e.metrics.knockRefused.Add(1)
+			return nil, errKnockRefused
+		}
+		if !e.knockSeen.admit(chi.KeyShareData, hour, now) {
+			e.metrics.knockReplayed.Add(1)
 			return nil, errKnockRefused
 		}
 		return nil, nil

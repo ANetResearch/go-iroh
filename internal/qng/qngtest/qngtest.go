@@ -13,6 +13,7 @@ import (
 	"github.com/tmc/go-iroh/internal/qng/internal/handshake"
 	"github.com/tmc/go-iroh/internal/qng/internal/protocol"
 	"github.com/tmc/go-iroh/internal/qng/internal/wire"
+	"github.com/tmc/go-iroh/internal/qng/quicvarint"
 )
 
 // Packet types reported by [Packets].
@@ -31,6 +32,8 @@ type Packet struct {
 	Type string
 	// DCID is the destination connection ID of a long-header packet.
 	DCID []byte
+	// SCID is the source connection ID of a long-header packet.
+	SCID []byte
 	// Raw holds the packet's bytes, header protection still applied.
 	Raw []byte
 }
@@ -49,7 +52,7 @@ func Packets(datagram []byte) []Packet {
 			out = append(out, Packet{Type: TypeOther, Raw: rest})
 			break
 		}
-		p := Packet{DCID: hdr.DestConnectionID.Bytes(), Raw: packet}
+		p := Packet{DCID: hdr.DestConnectionID.Bytes(), SCID: hdr.SrcConnectionID.Bytes(), Raw: packet}
 		switch hdr.Type {
 		case protocol.PacketTypeInitial:
 			p.Type = TypeInitial
@@ -64,6 +67,44 @@ func Packets(datagram []byte) []Packet {
 		}
 		out = append(out, p)
 		rest = next
+	}
+	return out
+}
+
+// ClientInitials packs clientHello into the client Initial packets a QUIC
+// version 1 client sends to open a connection with destination connection ID
+// dcid from source connection ID scid: CRYPTO frames of at most 1000 bytes,
+// one packet per 1200-byte datagram, packet numbers from 0, sealed and
+// header-protected with the Initial keys of dcid. Anyone who saw a
+// ClientHello can do this, since Initial keys are public.
+func ClientInitials(dcid, scid, clientHello []byte) [][]byte {
+	sealer, _ := handshake.NewInitialAEAD(protocol.ParseConnectionID(dcid), protocol.PerspectiveClient, protocol.Version1)
+	const datagram, chunk, tag, pnLen = 1200, 1000, 16, 4
+	var out [][]byte
+	for off, pn := 0, 0; off < len(clientHello); pn++ {
+		end := min(off+chunk, len(clientHello))
+		frames := []byte{0x06} // CRYPTO
+		frames = quicvarint.Append(frames, uint64(off))
+		frames = quicvarint.Append(frames, uint64(end-off))
+		frames = append(frames, clientHello[off:end]...)
+		hdr := []byte{0xc0 | (pnLen - 1), 0, 0, 0, 1, byte(len(dcid))}
+		hdr = append(hdr, dcid...)
+		hdr = append(hdr, byte(len(scid)))
+		hdr = append(hdr, scid...)
+		hdr = append(hdr, 0) // no token
+		if pad := datagram - (len(hdr) + 2 + pnLen) - len(frames) - tag; pad > 0 {
+			frames = append(frames, make([]byte, pad)...) // PADDING
+		}
+		length := pnLen + len(frames) + tag
+		hdr = append(hdr, byte(0x40|length>>8), byte(length))
+		pnOffset := len(hdr)
+		hdr = append(hdr, byte(pn>>24), byte(pn>>16), byte(pn>>8), byte(pn))
+		ad := append([]byte(nil), hdr...)
+		pkt := sealer.Seal(append([]byte(nil), hdr...), frames, protocol.PathIDZero, protocol.PacketNumber(pn), ad)
+		sample := append([]byte(nil), pkt[pnOffset+pnLen:pnOffset+pnLen+16]...)
+		sealer.EncryptHeader(sample, &pkt[0], pkt[pnOffset:pnOffset+pnLen])
+		out = append(out, pkt)
+		off = end
 	}
 	return out
 }

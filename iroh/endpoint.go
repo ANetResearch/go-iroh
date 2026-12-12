@@ -56,6 +56,8 @@ type Endpoint struct {
 	sessionCache *SessionCache // nil with WithoutSessionResumption
 	noResumption bool
 	sniKnock     bool
+	// knockSeen refuses replayed ClientHellos under WithSNIKnock.
+	knockSeen *knockReplayCache
 	// candidateFilter, when set, decides which local addresses Addr reports
 	// and NAT traversal advertises (WithCandidateFilter).
 	candidateFilter func(netip.AddrPort) bool
@@ -816,6 +818,7 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 		keyExchange:  c.keyExchange,
 		noResumption: c.noResumption,
 		sniKnock:     c.sniKnock,
+		knockSeen:    newKnockReplayCache(knockReplayCapacity),
 		candidateFilter: c.candidateFilter,
 		retireRelayAfter: c.retireRelayAfter,
 		// A nil udp means there is no IP transport (relay-only bind, or the js
