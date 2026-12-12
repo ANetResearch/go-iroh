@@ -56,6 +56,9 @@ type Endpoint struct {
 	sessionCache *SessionCache // nil with WithoutSessionResumption
 	noResumption bool
 	sniKnock     bool
+	// candidateFilter, when set, decides which local addresses Addr reports
+	// and NAT traversal advertises (WithCandidateFilter).
+	candidateFilter func(netip.AddrPort) bool
 	// knockClock and knockName are test hooks for the SNI knock: the clock
 	// both sides use, and a client name in place of the computed knock.
 	knockClock func() time.Time
@@ -153,6 +156,7 @@ type config struct {
 	proxy            func(*url.URL) (*url.URL, error)
 	noResumption     bool
 	sniKnock         bool
+	candidateFilter  func(netip.AddrPort) bool
 }
 
 // Option configures an [Endpoint] at [Bind] time.
@@ -491,6 +495,30 @@ func withLocalInterfaceAddrs(fn func() []netip.Addr) Option {
 	}
 }
 
+// WithCandidateFilter restricts the endpoint's own direct addresses that leave
+// it: those reported by [Endpoint.Addr] and [Endpoint.WatchAddr], and the NAT
+// traversal candidates advertised to peers (QNT ADD_ADDRESS and REACH_OUT
+// frames). f is called with each candidate, whatever its source (the bound
+// address, interface addresses, net report reflexive addresses, port mappings
+// and [Endpoint.AddExternalAddr]), and an address is used only if it returns
+// true. Without a filter every candidate is used.
+//
+// Use it to keep LAN, container and VPN addresses from peers. f must be fast,
+// must not block, and may be called concurrently. Remote addresses a peer
+// advertises are judged by [WithPathFilter] instead.
+func WithCandidateFilter(f func(netip.AddrPort) bool) Option {
+	return func(c *config) error {
+		c.candidateFilter = f
+		return nil
+	}
+}
+
+// candidateAllowed reports whether the candidate filter lets addr leave the
+// endpoint.
+func (e *Endpoint) candidateAllowed(addr netip.AddrPort) bool {
+	return e.candidateFilter == nil || e.candidateFilter(addr)
+}
+
 // WithoutSessionResumption turns off TLS session resumption and 0-RTT on both
 // sides of every connection of the endpoint. As a server it issues no session
 // tickets and refuses 0-RTT early data; as a client it keeps no session cache,
@@ -766,6 +794,7 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 		keyExchange:  c.keyExchange,
 		noResumption: c.noResumption,
 		sniKnock:     c.sniKnock,
+		candidateFilter: c.candidateFilter,
 		// A nil udp means there is no IP transport (relay-only bind, or the js
 		// build where bindPacketConn never returns a socket), so IP addresses
 		// must not be advertised regardless of the requested disableIP.
@@ -1076,14 +1105,16 @@ func (e *Endpoint) localNATTraversalCandidates() []netip.AddrPort {
 	if e.disableIP {
 		return addrs
 	}
-	if addr, ok := canonicalNATTraversalCandidate(e.LocalAddr()); ok {
+	if addr, ok := canonicalNATTraversalCandidate(e.LocalAddr()); ok && e.candidateAllowed(addr) {
 		addrs = appendUniqueNATTraversalCandidate(addrs, addr)
 	}
 	e.mu.Lock()
 	external := e.externalNATLocked()
 	e.mu.Unlock()
 	for _, addr := range external {
-		addrs = appendUniqueNATTraversalCandidate(addrs, addr)
+		if e.candidateAllowed(addr) {
+			addrs = appendUniqueNATTraversalCandidate(addrs, addr)
+		}
 	}
 	return addrs
 }
@@ -1355,7 +1386,7 @@ func (e *Endpoint) Addr() netaddr.EndpointAddr {
 		// interface on that host". Advertising it gives peers a target that
 		// resolves to their own loopback, and it makes NAT traversal probes
 		// arrive from a source the connection does not recognize.
-		if addr, ok := canonicalNATTraversalCandidate(e.LocalAddr()); ok {
+		if addr, ok := canonicalNATTraversalCandidate(e.LocalAddr()); ok && e.candidateAllowed(addr) {
 			a = a.WithIP(addr)
 		}
 	}
@@ -1364,7 +1395,9 @@ func (e *Endpoint) Addr() netaddr.EndpointAddr {
 	e.mu.Unlock()
 	if !e.disableIP {
 		for _, addr := range external {
-			a = a.WithIP(addr)
+			if e.candidateAllowed(addr) {
+				a = a.WithIP(addr)
+			}
 		}
 	}
 	for _, addr := range e.localCustomAddrs(context.Background()) {
@@ -1402,11 +1435,13 @@ func endpointAddrEqual(a, b netaddr.EndpointAddr) bool {
 func (e *Endpoint) addrLocked() netaddr.EndpointAddr {
 	a := netaddr.NewEndpointAddr(e.ID())
 	if !e.disableIP {
-		if addr, ok := canonicalNATTraversalCandidate(e.LocalAddr()); ok {
+		if addr, ok := canonicalNATTraversalCandidate(e.LocalAddr()); ok && e.candidateAllowed(addr) {
 			a = a.WithIP(addr)
 		}
 		for _, addr := range e.externalNATLocked() {
-			a = a.WithIP(addr)
+			if e.candidateAllowed(addr) {
+				a = a.WithIP(addr)
+			}
 		}
 	}
 	for _, addr := range e.localCustomAddrs(context.Background()) {
