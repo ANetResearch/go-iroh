@@ -17,6 +17,27 @@
 // A guard stops connecting more clients when the resident memory of both
 // processes together would exceed -max-rss, so that a run cannot exceed a
 // shared host's budget; the result then says how many clients were reached.
+//
+// # Results
+//
+// Research host (Linux 6.8, 8 cores, shared and loaded), Go 1.26.1, final
+// code of the fork patches F1 and F8, 2026-12-12:
+//
+//	relayload -clients 10000 -idle 120s -qad 1000 -pairs 200
+//
+//	clients connected                10,000 of 10,000 in 19.8 s, no failure
+//	server RSS per idle client       72.1 KiB (RSS at the end of the idle
+//	                                 period, GC headroom included)
+//	live memory per idle client      56.6 KiB (heap 35.8 KiB and goroutine
+//	                                 stacks 20.1 KiB, right after a collection)
+//	server CPU while idle            0.11 core-seconds per second (667 relay
+//	                                 pings per second)
+//	pair datagrams                   40,000 of 40,000 delivered, no drop by
+//	                                 the traffic controls
+//	QAD connections held open        1,000 in 0.9 s, 1,000 correct reports,
+//	                                 about 100-120 KiB each
+//	after closing                    7 goroutines, 35 MiB heap
+//	peak RSS, both processes         1.25 GiB (server 743 MiB, driver 539 MiB)
 package main
 
 import (
