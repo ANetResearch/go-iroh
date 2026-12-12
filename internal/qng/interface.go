@@ -217,6 +217,15 @@ type Config struct {
 	// negotiated when both peers advertise a non-zero value.
 	MaxRemoteNATTraversalAddresses *uint8
 
+	// HoldNATTraversal starts every connection with QNT held: the connection
+	// sends no ADD_ADDRESS, REACH_OUT or traversal probe, and refuses to start
+	// a traversal round, until [Conn.ReleaseNATTraversal] is called. Local
+	// candidates added meanwhile are advertised at release, and REACH_OUT
+	// frames received meanwhile are acted on then. It lets an application
+	// decide whether to reveal its addresses to the peer after the handshake
+	// has authenticated it.
+	HoldNATTraversal bool
+
 	// SendObservedAddressReports enables sending QUIC Address Discovery
 	// OBSERVED_ADDRESS frames (draft-seemann-quic-address-discovery): on each
 	// 1-RTT packet received from the peer this endpoint reports the peer's source

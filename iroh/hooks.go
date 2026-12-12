@@ -48,8 +48,11 @@ type EndpointHooks interface {
 	// on a separate goroutine with a background context: a hook that touches
 	// shared state must be safe for concurrent use.
 	//
-	// NAT traversal may start before AfterHandshake runs, so direct path
-	// probing can begin before a rejecting hook closes the connection.
+	// NAT traversal is held until every AfterHandshake hook has returned nil:
+	// before that the endpoint advertises no candidate address, sends no
+	// REACH_OUT and no traversal probe, and opens no direct path, so a peer a
+	// hook refuses learns none of this endpoint's addresses from the
+	// connection.
 	AfterHandshake(ctx context.Context, conn *Conn) error
 }
 

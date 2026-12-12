@@ -32,6 +32,10 @@ var ErrNATTraversalNotClient = errors.New("quic: nat traversal round needs the c
 // peer's ADD_ADDRESS set is empty.
 var ErrNATTraversalNotEnoughAddresses = errors.New("quic: not enough nat traversal addresses")
 
+// ErrNATTraversalHeld is returned by [Conn.InitiateNATTraversalRound] while the
+// connection's NAT traversal is held (see Config.HoldNATTraversal).
+var ErrNATTraversalHeld = errors.New("quic: nat traversal held")
+
 // ErrNATTraversalTooManyAddresses is returned when a QNT address set is full.
 var ErrNATTraversalTooManyAddresses = errors.New("quic: too many nat traversal addresses")
 
@@ -61,6 +65,12 @@ type qntLocalState struct {
 	// non-empty; created lazily under mu.
 	remoteReady     chan struct{}
 	remoteReadyDone bool
+	// held is set while the application has not released NAT traversal
+	// (Config.HoldNATTraversal); released records that it has.
+	// heldReachOut keeps REACH_OUT frames received while held.
+	held         bool
+	released     bool
+	heldReachOut []*wire.ReachOutFrame
 }
 
 func (st *qntLocalState) remoteReadyChLocked() chan struct{} {
@@ -110,10 +120,47 @@ func (c *Conn) AddNATTraversalAddress(addr netip.AddrPort) error {
 	seq := st.nextLocalAddressSeqNo
 	st.nextLocalAddressSeqNo++
 	st.local = append(st.local, qntLocalAddress{addr: addr, seq: seq})
-	if c.perspective == protocol.PerspectiveServer {
+	if c.perspective == protocol.PerspectiveServer && !c.qntHeldLocked(st) {
 		c.queueLocalAddAddressFrame(seq, addr)
 	}
 	return nil
+}
+
+// qntHeldLocked reports whether NAT traversal is still held. st.mu must be
+// held.
+func (c *Conn) qntHeldLocked(st *qntLocalState) bool {
+	return c.config.HoldNATTraversal && !st.released
+}
+
+// ReleaseNATTraversal ends the hold of Config.HoldNATTraversal: a server
+// advertises the local candidates added so far, REACH_OUT frames received
+// while held are acted on, and traversal rounds may start. It is a no-op
+// when the connection was not held or is already released.
+func (c *Conn) ReleaseNATTraversal() {
+	st := c.qntLocalState()
+	st.mu.Lock()
+	if !c.config.HoldNATTraversal || st.released {
+		st.mu.Unlock()
+		return
+	}
+	st.released = true
+	var adds []qntLocalAddress
+	if c.perspective == protocol.PerspectiveServer {
+		adds = slices.Clone(st.local)
+	}
+	held := st.heldReachOut
+	st.heldReachOut = nil
+	st.mu.Unlock()
+	if !c.qntAPINegotiated() {
+		return
+	}
+	for _, a := range adds {
+		c.queueLocalAddAddressFrame(a.seq, a.addr)
+	}
+	for _, f := range held {
+		_ = c.qntQueueReachOutProbe(f)
+	}
+	c.scheduleSending()
 }
 
 // RemoveNATTraversalAddress removes a local QNT candidate address.
@@ -136,8 +183,9 @@ func (c *Conn) RemoveNATTraversalAddress(addr netip.AddrPort) error {
 	}
 	seq := st.local[i].seq
 	st.local = slices.Delete(st.local, i, i+1)
+	held := c.qntHeldLocked(st)
 	st.mu.Unlock()
-	if c.perspective == protocol.PerspectiveServer {
+	if c.perspective == protocol.PerspectiveServer && !held {
 		c.queueLocalRemoveAddressFrame(seq)
 	}
 	return nil
@@ -191,6 +239,10 @@ func (c *Conn) InitiateNATTraversalRound(ctx context.Context) ([]netip.AddrPort,
 	}
 	st := c.qntLocalState()
 	st.mu.Lock()
+	if c.qntHeldLocked(st) {
+		st.mu.Unlock()
+		return nil, ErrNATTraversalHeld
+	}
 	remote := st.remote.addresses()
 	if len(st.local) == 0 || len(remote) == 0 {
 		st.mu.Unlock()
@@ -531,6 +583,18 @@ func (c *Conn) handleReachOutFrame(frame *wire.ReachOutFrame) error {
 	if frame == nil {
 		return nil
 	}
+	st := c.qntLocalState()
+	st.mu.Lock()
+	if c.qntHeldLocked(st) {
+		// Probing the peer's addresses would reveal ours before the
+		// application has accepted the peer. Keep the frame for release.
+		if len(st.heldReachOut) < int(c.qntRemoteAddressLimit()) {
+			st.heldReachOut = append(st.heldReachOut, frame)
+		}
+		st.mu.Unlock()
+		return nil
+	}
+	st.mu.Unlock()
 	return c.qntQueueReachOutProbe(frame)
 }
 

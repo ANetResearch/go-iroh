@@ -732,6 +732,10 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 		// The first path is checked in afterHandshake, which installs the
 		// per-connection filter; until then qng refuses every other path.
 		RequirePathFilter: c.pathFilter != nil,
+		// NAT traversal stays held until the AfterHandshake hooks accept the
+		// connection (afterHandshake releases it), so a peer the hooks refuse
+		// learns no candidate address and receives no probe.
+		HoldNATTraversal: true,
 	}
 	if c.transportConfig != nil {
 		if c.transportConfig.KeepAlivePeriod != 0 {
@@ -2140,6 +2144,9 @@ func (e *Endpoint) afterHandshake(ctx context.Context, conn *Conn) error {
 			return err
 		}
 	}
+	// Every hook accepted the peer: it may now learn this endpoint's
+	// candidate addresses and receive NAT traversal probes.
+	conn.releaseNATTraversal()
 	return nil
 }
 
@@ -2217,6 +2224,11 @@ func (e *Endpoint) registerConn(remote key.EndpointID, qc *quic.Conn, remoteAddr
 	// ADD_ADDRESS lands after a relay-won dial. The server side of QNT
 	// receives no ADD_ADDRESS and parks here until the connection closes.
 	go func() {
+		select {
+		case <-adapter.natReleased:
+		case <-qc.Context().Done():
+			return
+		}
 		select {
 		case <-qc.NATTraversalRemoteAddrsReady():
 			if actor.TriggerHolepunchConn(adapter) == nil {
