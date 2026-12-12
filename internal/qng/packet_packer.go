@@ -1139,11 +1139,20 @@ func (p *packetPacker) appendLongHeaderPacket(buffer *udp.PacketBuffer, header *
 	raw = p.encryptPacket(raw, sealer, protocol.PathIDZero, header.PacketNumber, payloadOffset, pnLen)
 	buffer.Data = buffer.Data[:len(buffer.Data)+len(raw)]
 
+	// The framer returns a lone STREAM frame in pl.streamFrame rather than in
+	// pl.streamFrames. A 0-RTT packet carries STREAM frames, so the lone frame
+	// must be recorded too: a packet registered without it is not
+	// ack-eliciting, is never declared lost, and its data is never
+	// retransmitted.
+	streamFrames := pl.streamFrames
+	if pl.hasStreamFrame {
+		streamFrames = append(streamFrames, pl.streamFrame)
+	}
 	return &longHeaderPacket{
 		header:       header,
 		ack:          pl.ack,
 		frames:       pl.frames,
-		streamFrames: pl.streamFrames,
+		streamFrames: streamFrames,
 		length:       protocol.ByteCount(len(raw)),
 	}, nil
 }
