@@ -5,6 +5,13 @@
 // ids. It is intentionally small: persistence, metrics, access control, and
 // clustering belong above this package.
 //
+// Between clients the server applies traffic controls: a source may send a
+// destination that has not answered it only a few datagrams per window
+// ([WithUnsolicitedLimit]), each destination receives at most a set number of
+// bytes per second over all sources ([WithInboundRate]), and the number of
+// clients can be bounded ([WithMaxClients]). [Server.Disconnect] ends a
+// client's session, for a host that withdraws an endpoint's access.
+//
 // The Go API is not stable before v1 and may change in any v0 release.
 package relayserver
 
@@ -52,6 +59,21 @@ const (
 	defaultMaxPendingAuth        = 256
 )
 
+// Defaults of the traffic controls a relay applies between its clients. The
+// values are those of ANet's connectivity design (fork patch F8, review
+// finding SR-15).
+const (
+	// DefaultUnsolicitedLimit and DefaultUnsolicitedWindow bound unsolicited
+	// traffic: until a destination has sent a datagram to a source in the
+	// destination's current session, the source may send it at most
+	// DefaultUnsolicitedLimit datagrams per DefaultUnsolicitedWindow.
+	DefaultUnsolicitedLimit  = 32
+	DefaultUnsolicitedWindow = 10 * time.Second
+	// DefaultInboundRate bounds the bytes per second the relay forwards to
+	// one destination, over all sources together.
+	DefaultInboundRate = 8 * 1024 * 1024
+)
+
 // maxSentTo bounds a session's destination table. Its keys are chosen by the
 // client itself -- one entry per distinct connected peer it addresses -- so the
 // table is grown by the sender's own traffic and cannot be left unbounded. A
@@ -61,6 +83,13 @@ const (
 // keeps a relay route until its own loss recovery tears the path down, the same
 // as when the notice is dropped by a full send queue.
 const maxSentTo = 1024
+
+// maxUnsolicited bounds a session's table of destinations it sends to
+// unsolicited. Entries whose window has ended and entries that merely cache a
+// solicitation are evicted when the table is full; if every entry is a live
+// window, a datagram to yet another destination is dropped, so a source cannot
+// reset its windows by cycling through more destinations than the table holds.
+const maxUnsolicited = 1024
 
 // Server is an iroh relay protocol HTTP handler.
 type Server struct {
@@ -75,14 +104,30 @@ type Server struct {
 	accessControl        func(ctx context.Context, id key.EndpointID) error
 	minProtocolVersion   relay.ProtocolVersion
 	relayURLs            atomic.Pointer[relayproto.RelayURLs]
-	metrics              relayMetrics
+	maxClients           int
+	unsolicitedLimit     int
+	unsolicitedWindow    time.Duration
+	inboundRate          int64
+	// disconnectEpoch counts Disconnect calls. A handshake that saw a call
+	// between its access check and its registration checks access again, so
+	// a session cannot slip past a Disconnect issued while it was being set
+	// up.
+	disconnectEpoch atomic.Uint64
+	// sessionGen numbers sessions (session.gen).
+	sessionGen atomic.Uint64
+	metrics    relayMetrics
 }
 
 type relayMetrics struct {
-	clientsAccepted    atomic.Uint64
-	pings              atomic.Uint64
-	datagramsForwarded atomic.Uint64
-	datagramsDropped   atomic.Uint64
+	clientsAccepted     atomic.Uint64
+	clientsDenied       atomic.Uint64
+	clientsRefusedFull  atomic.Uint64
+	clientsDisconnected atomic.Uint64
+	pings               atomic.Uint64
+	datagramsForwarded  atomic.Uint64
+	datagramsDropped    atomic.Uint64
+	unsolicitedDropped  atomic.Uint64
+	inboundCapDropped   atomic.Uint64
 }
 
 // Option configures a [Server].
@@ -108,6 +153,35 @@ func WithAccessControl(fn func(ctx context.Context, id key.EndpointID) error) Op
 // to observe validation errors.
 func WithRelayURLs(urls ...netaddr.RelayURL) Option {
 	return func(s *Server) { _ = s.SetRelayURLs(urls...) }
+}
+
+// WithMaxClients bounds the number of connected relay clients. Past it, new
+// relay connections are refused with HTTP 503 before the WebSocket upgrade.
+// n <= 0 (the default) means no bound.
+func WithMaxClients(n int) Option {
+	return func(s *Server) { s.maxClients = n }
+}
+
+// WithUnsolicitedLimit sets the unsolicited-traffic limit: until destination D
+// has sent at least one datagram to source S in D's current session, S may
+// send D at most n datagrams (counting each datagram of a batch) per window,
+// and further datagrams are dropped. Windows are fixed, starting at S's first
+// unsolicited datagram to D. The default is [DefaultUnsolicitedLimit] per
+// [DefaultUnsolicitedWindow]; n <= 0 or window <= 0 disables the limit.
+func WithUnsolicitedLimit(n int, window time.Duration) Option {
+	return func(s *Server) {
+		s.unsolicitedLimit = n
+		s.unsolicitedWindow = window
+	}
+}
+
+// WithInboundRate sets the per-destination inbound cap: the bytes per second
+// the relay forwards to one client, over all sources together (token bucket,
+// burst of one eighth of a second, at least one maximum-size frame). Datagrams
+// over the cap are dropped. The default is [DefaultInboundRate]; <= 0
+// disables the cap.
+func WithInboundRate(bytesPerSecond int64) Option {
+	return func(s *Server) { s.inboundRate = bytesPerSecond }
 }
 
 // WithMinProtocolVersion sets the minimum relay protocol version the server
@@ -181,6 +255,9 @@ func NewWithOptions(opts ...Option) *Server {
 		maxQueuedBytes:       defaultMaxQueuedBytes,
 		pendingAuth:          make(chan struct{}, defaultMaxPendingAuth),
 		minProtocolVersion:   relay.ProtocolOldest,
+		unsolicitedLimit:     DefaultUnsolicitedLimit,
+		unsolicitedWindow:    DefaultUnsolicitedWindow,
+		inboundRate:          DefaultInboundRate,
 	}
 	for _, o := range opts {
 		o(s)
@@ -188,14 +265,60 @@ func NewWithOptions(opts ...Option) *Server {
 	return s
 }
 
-// Snapshot returns the server's counter snapshot for [metrics.Registry].
+// Snapshot returns the server's counter snapshot for [metrics.Registry]:
+//
+//   - clients_accepted: sessions established.
+//   - clients_denied: handshakes refused by the access control.
+//   - clients_refused_full: connections refused by [WithMaxClients].
+//   - clients_disconnected: sessions ended by [Server.Disconnect].
+//   - pings: pings answered.
+//   - datagrams_forwarded: datagram frames queued for their destination.
+//   - datagrams_dropped: datagram frames without a connected destination or
+//     dropped by a full destination queue.
+//   - datagrams_unsolicited_dropped: datagrams (each datagram of a batch
+//     counted) dropped by the unsolicited-traffic limit.
+//   - datagrams_inbound_dropped: datagram frames dropped by the
+//     per-destination inbound cap.
 func (s *Server) Snapshot() metrics.Snapshot {
 	return metrics.Snapshot{
-		"clients_accepted":    s.metrics.clientsAccepted.Load(),
-		"pings":               s.metrics.pings.Load(),
-		"datagrams_forwarded": s.metrics.datagramsForwarded.Load(),
-		"datagrams_dropped":   s.metrics.datagramsDropped.Load(),
+		"clients_accepted":              s.metrics.clientsAccepted.Load(),
+		"clients_denied":                s.metrics.clientsDenied.Load(),
+		"clients_refused_full":          s.metrics.clientsRefusedFull.Load(),
+		"clients_disconnected":          s.metrics.clientsDisconnected.Load(),
+		"pings":                         s.metrics.pings.Load(),
+		"datagrams_forwarded":           s.metrics.datagramsForwarded.Load(),
+		"datagrams_dropped":             s.metrics.datagramsDropped.Load(),
+		"datagrams_unsolicited_dropped": s.metrics.unsolicitedDropped.Load(),
+		"datagrams_inbound_dropped":     s.metrics.inboundCapDropped.Load(),
 	}
+}
+
+// Clients returns the number of connected relay clients.
+func (s *Server) Clients() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.clients)
+}
+
+// Disconnect ends the session of endpoint id at once, if it is connected, and
+// reports whether it was. The client's WebSocket is closed without a close
+// handshake; the peers it sent to receive an endpoint-gone notice as on any
+// disconnect.
+//
+// Disconnect does not refuse the endpoint's next connection: the caller makes
+// the access control (see [WithAccessControl]) refuse id first and then calls
+// Disconnect. A handshake that passed the access control before that change
+// and registers after the call checks access again, so no session of id
+// survives the pair of steps.
+func (s *Server) Disconnect(id key.EndpointID) bool {
+	s.disconnectEpoch.Add(1)
+	sess := s.lookup(id)
+	if sess == nil {
+		return false
+	}
+	sess.end()
+	s.metrics.clientsDisconnected.Add(1)
+	return true
 }
 
 // ServeHTTP handles relay WebSocket requests at /relay, net-report latency
@@ -245,24 +368,58 @@ func isValidCaptivePortalChallenge(s string) bool {
 }
 
 type session struct {
-	id             key.EndpointID
+	id key.EndpointID
+	// gen identifies this session among all sessions of the server; it is
+	// never 0 for a registered session.
+	gen            uint64
 	version        relayproto.ProtocolVersion
 	send           chan *[]byte
 	queuedBytes    atomic.Int64
 	maxQueuedBytes int64
 	replaced       chan []byte
 	replaceOnce    sync.Once
+	// cancel ends the session (its read and write loops close the
+	// WebSocket); conn is closed at once as well. Both are nil for sessions
+	// built by tests.
+	cancel context.CancelFunc
+	conn   *websocket.Conn
 
 	// sentTo holds the peers this session has sent a datagram to, which are
 	// exactly the peers that hold a relay route back to it (a client records a
 	// route only on receipt, internal/socket/relay_actor.go:888) and so the
-	// only ones its departure concerns. It is read and written solely by the
-	// session's read goroutine, which also runs the deferred unregister, and
-	// needs no lock of its own.
-	sentTo map[key.EndpointID]bool
+	// only ones its departure concerns. It also tells the unsolicited-traffic
+	// limit which sources this session has answered. Only the session's read
+	// goroutine writes it, under sentToMu; that goroutine reads it without the
+	// lock, other sessions' read goroutines read it under the lock.
+	sentToMu sync.RWMutex
+	sentTo   map[key.EndpointID]bool
+
+	// unsolicited holds, per destination, this session's state under the
+	// unsolicited-traffic limit. Read goroutine only.
+	unsolicited map[key.EndpointID]*unsolicitedState
+
+	// inbound is the per-destination inbound cap, shared by every source that
+	// sends to this session; nil when the cap is off.
+	inbound *rateLimiter
+}
+
+// unsolicitedState is a source session's state toward one destination.
+type unsolicitedState struct {
+	// solicitedBy is the gen of the destination session known to have sent
+	// to the source, or 0. While it is the destination's current session, the
+	// source is not limited. A gen rather than a pointer, so that the table
+	// does not keep ended sessions in memory.
+	solicitedBy uint64
+	windowStart time.Time
+	count       int
 }
 
 func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
+	if s.maxClients > 0 && s.Clients() >= s.maxClients {
+		s.metrics.clientsRefusedFull.Add(1)
+		http.Error(w, "relay full", http.StatusServiceUnavailable)
+		return
+	}
 	select {
 	case s.pendingAuth <- struct{}{}:
 	case <-r.Context().Done():
@@ -313,22 +470,25 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The session's context ends the session: Disconnect cancels it, and
+	// reads and writes on a WebSocket whose context is canceled close the
+	// connection.
+	ctx, endSession := context.WithCancel(ctx)
+	defer endSession()
+
 	authCtx, authCancel := context.WithTimeout(ctx, s.establishTimeout)
 	id, err := authenticate(authCtx, conn, version, relayURLs, r.TLS, r.Header.Get(relayproto.ClientAuthHeader))
 	if err != nil {
 		authCancel()
 		return
 	}
-	if s.accessControl != nil {
-		if err := s.accessControl(authCtx, id); err != nil {
-			deny(authCtx, conn, "not allowed")
-			authCancel()
-			return
-		}
+	epoch := s.disconnectEpoch.Load()
+	if !s.allowed(authCtx, conn, id) {
+		authCancel()
+		return
 	}
 	<-s.pendingAuth
 	pendingAuth = false
-	s.metrics.clientsAccepted.Add(1)
 
 	sess := &session{
 		id:             id,
@@ -336,6 +496,11 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 		send:           make(chan *[]byte, relayproto.PerClientSendQueueDepth),
 		maxQueuedBytes: s.maxQueuedBytes,
 		replaced:       make(chan []byte, 1),
+		cancel:         endSession,
+		conn:           conn,
+	}
+	if s.inboundRate > 0 {
+		sess.inbound = newRateLimiter(s.inboundRate, max(s.inboundRate/8, maxFrameSize))
 	}
 	if old := s.register(sess); old != nil {
 		old.replace(relayproto.RelayToClientMsg{
@@ -344,6 +509,14 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	defer s.unregister(sess)
+	// A Disconnect since the access check may have been meant for this
+	// endpoint and found no session to end: check again now that the session
+	// is registered, where any later Disconnect finds it.
+	if s.disconnectEpoch.Load() != epoch && !s.allowed(authCtx, conn, id) {
+		authCancel()
+		return
+	}
+	s.metrics.clientsAccepted.Add(1)
 
 	// Confirm the handshake only once the session can be routed to. The client
 	// treats the confirmation as permission to send, and peers may already be
@@ -383,6 +556,20 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 		}
 		s.handleClientMsg(sess, msg)
 	}
+}
+
+// allowed runs the access control, if any, and denies the handshake when it
+// refuses id.
+func (s *Server) allowed(ctx context.Context, conn *websocket.Conn, id key.EndpointID) bool {
+	if s.accessControl == nil {
+		return true
+	}
+	if err := s.accessControl(ctx, id); err != nil {
+		s.metrics.clientsDenied.Add(1)
+		deny(ctx, conn, "not allowed")
+		return false
+	}
+	return true
 }
 
 func (s *Server) offeredProtocolVersions(relayURLs *relayproto.RelayURLs) []relayproto.ProtocolVersion {
@@ -530,14 +717,25 @@ func (s *Server) handleClientMsg(src *session, msg relayproto.ClientToRelayMsg) 
 			s.metrics.datagramsDropped.Add(1)
 			return
 		}
+		// Drops by the traffic controls look to the sender exactly like a
+		// destination that is absent or slow: nothing is sent back.
+		if n := datagramCount(msg.Datagrams); !s.admitUnsolicited(src, dst, n, time.Now()) {
+			s.metrics.unsolicitedDropped.Add(uint64(n))
+			return
+		}
 		src.noteSentTo(msg.DstEndpointID)
-		// Dropped datagrams surface downstream as QUIC loss and retransmission;
-		// count them so overload is visible without packet captures.
-		if !dst.enqueue(relayproto.RelayToClientMsg{
+		out := relayproto.RelayToClientMsg{
 			Type:             relayproto.FrameRelayToClientDatagram,
 			RemoteEndpointID: src.id,
 			Datagrams:        msg.Datagrams,
-		}) {
+		}
+		if dst.inbound != nil && !dst.inbound.allow(out.EncodedLen(), time.Now()) {
+			s.metrics.inboundCapDropped.Add(1)
+			return
+		}
+		// Dropped datagrams surface downstream as QUIC loss and retransmission;
+		// count them so overload is visible without packet captures.
+		if !dst.enqueue(out) {
 			s.metrics.datagramsDropped.Add(1)
 			return
 		}
@@ -548,7 +746,95 @@ func (s *Server) handleClientMsg(src *session, msg relayproto.ClientToRelayMsg) 
 	}
 }
 
+// datagramCount is the number of datagrams in d: one, or for a batch one per
+// segment.
+func datagramCount(d relayproto.Datagrams) int {
+	if d.SegmentSize == 0 || len(d.Contents) == 0 {
+		return 1
+	}
+	return (len(d.Contents) + int(d.SegmentSize) - 1) / int(d.SegmentSize)
+}
+
+// admitUnsolicited applies the unsolicited-traffic limit to n datagrams from
+// src to dst and reports whether they may be forwarded. It runs on src's read
+// goroutine.
+func (s *Server) admitUnsolicited(src, dst *session, n int, now time.Time) bool {
+	if s.unsolicitedLimit <= 0 || s.unsolicitedWindow <= 0 {
+		return true
+	}
+	st := src.unsolicited[dst.id]
+	if st != nil && st.solicitedBy != 0 && st.solicitedBy == dst.gen {
+		return true
+	}
+	if dst.hasSentTo(src.id) {
+		// Solicited: remember it, so later datagrams skip dst's lock. A full
+		// table only costs the lookup again.
+		if st == nil {
+			st = src.unsolicitedEntry(dst.id, now, s.unsolicitedWindow)
+		}
+		if st != nil {
+			st.solicitedBy = dst.gen
+		}
+		return true
+	}
+	if st == nil {
+		if st = src.unsolicitedEntry(dst.id, now, s.unsolicitedWindow); st == nil {
+			return false
+		}
+	}
+	st.solicitedBy = 0
+	if now.Sub(st.windowStart) >= s.unsolicitedWindow {
+		st.windowStart = now
+		st.count = 0
+	}
+	if st.count+n > s.unsolicitedLimit {
+		return false
+	}
+	st.count += n
+	return true
+}
+
+// unsolicitedEntry returns a new entry for id in s's unsolicited table, or nil
+// when the table is full of live windows. Read goroutine only.
+func (s *session) unsolicitedEntry(id key.EndpointID, now time.Time, window time.Duration) *unsolicitedState {
+	if s.unsolicited == nil {
+		s.unsolicited = make(map[key.EndpointID]*unsolicitedState)
+	}
+	if len(s.unsolicited) >= maxUnsolicited {
+		for k, st := range s.unsolicited {
+			if st.solicitedBy != 0 || now.Sub(st.windowStart) >= window {
+				delete(s.unsolicited, k)
+			}
+		}
+		if len(s.unsolicited) >= maxUnsolicited {
+			return nil
+		}
+	}
+	st := &unsolicitedState{windowStart: now}
+	s.unsolicited[id] = st
+	return st
+}
+
+// hasSentTo reports whether s has sent a datagram to id in this session. Any
+// goroutine.
+func (s *session) hasSentTo(id key.EndpointID) bool {
+	s.sentToMu.RLock()
+	defer s.sentToMu.RUnlock()
+	return s.sentTo[id]
+}
+
+// end ends the session: its loops stop and its WebSocket closes.
+func (s *session) end() {
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if s.conn != nil {
+		_ = s.conn.CloseNow()
+	}
+}
+
 func (s *Server) register(sess *session) *session {
+	sess.gen = s.sessionGen.Add(1)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	old := s.clients[sess.id]
@@ -617,6 +903,8 @@ func (s *session) noteSentTo(id key.EndpointID) {
 	if s.sentTo[id] {
 		return
 	}
+	s.sentToMu.Lock()
+	defer s.sentToMu.Unlock()
 	if s.sentTo == nil {
 		s.sentTo = make(map[key.EndpointID]bool)
 	} else if len(s.sentTo) >= maxSentTo {
@@ -629,6 +917,35 @@ func (s *session) replace(msg relayproto.RelayToClientMsg) {
 	s.replaceOnce.Do(func() {
 		s.replaced <- msg.AppendTo(nil)
 	})
+}
+
+// rateLimiter is a token bucket that drops instead of waiting, for use from
+// several goroutines.
+type rateLimiter struct {
+	mu     sync.Mutex
+	rate   float64
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+func newRateLimiter(rate, burst int64) *rateLimiter {
+	return &rateLimiter{rate: float64(rate), burst: float64(burst), tokens: float64(burst), last: time.Now()}
+}
+
+// allow takes n tokens if the bucket holds them and reports whether it did.
+func (l *rateLimiter) allow(n int, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now.After(l.last) {
+		l.tokens = min(l.burst, l.tokens+now.Sub(l.last).Seconds()*l.rate)
+		l.last = now
+	}
+	if l.tokens < float64(n) {
+		return false
+	}
+	l.tokens -= float64(n)
+	return true
 }
 
 type byteLimiter struct {
