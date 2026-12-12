@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	mrand "math/rand/v2"
+	"net"
 	"net/url"
 	"sync"
 	"sync/atomic"
@@ -180,6 +181,9 @@ type RelayActorConfig struct {
 	// so nothing is ever sent back to that source. It is called on the relay
 	// read path and must be fast and must not block.
 	Admit func(src key.EndpointID) bool
+	// DialContext, if not nil, opens the TCP connections to relays; see
+	// [relayclient.Options.DialContext].
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	// dialer overrides the relay dial function. nil uses [defaultRelayDialer].
 	dialer relayDialer
 }
@@ -692,6 +696,7 @@ func (r *activeRelay) dial() (relayClient, bool, error) {
 			AuthToken:          r.parent.authTokenFor(r.url),
 			Proxy:              r.parent.cfg.Proxy,
 			MinProtocolVersion: r.parent.cfg.MinProtocolVersion,
+			DialContext:        r.parent.cfg.DialContext,
 		})
 		done <- result{c: c, err: err}
 	}()

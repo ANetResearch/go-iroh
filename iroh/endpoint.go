@@ -161,6 +161,7 @@ type config struct {
 	sniKnock         bool
 	candidateFilter  func(netip.AddrPort) bool
 	relayAdmission   func(key.EndpointID) bool
+	relayDial        func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // Option configures an [Endpoint] at [Bind] time.
@@ -770,6 +771,7 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 			Map:                relayMap,
 			Proxy:              c.proxy,
 			MinProtocolVersion: c.minRelayProtocolVersion,
+			DialContext:        c.relayDial,
 		}
 		if c.relayAdmission != nil {
 			admitter = &relayAdmitter{admit: c.relayAdmission}
@@ -919,6 +921,9 @@ func endpointNetReportRunner(c config, relayMap *relay.Map, dialer netreport.QAD
 	}
 	client := netreport.NewClient(relayMap)
 	client = client.WithProxy(c.proxy)
+	if c.relayDial != nil {
+		client = client.WithDialContext(c.relayDial)
+	}
 	if dialer != nil {
 		client = client.WithQADDialer(dialer)
 	}
