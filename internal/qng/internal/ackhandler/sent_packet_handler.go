@@ -1603,6 +1603,15 @@ func (h *sentPacketHandler) PTOCount() uint32 {
 	return h.getAppDataPath(protocol.PathIDZero).ptoCount
 }
 
+// OldestUnackedSendTime implements SentPacketHandler.
+func (h *sentPacketHandler) OldestUnackedSendTime() monotime.Time {
+	hist := h.getAppDataPath(protocol.PathIDZero).hist
+	if _, p := hist.FirstOutstanding(protocol.PacketNumberSpaceAppData); p != nil {
+		return p.SendTime
+	}
+	return 0
+}
+
 func (h *sentPacketHandler) ECNMode(isShortHeaderPacket bool) protocol.ECN {
 	if !h.enableECN {
 		return protocol.ECNUnsupported

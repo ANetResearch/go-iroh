@@ -17,24 +17,38 @@ type Metrics struct {
 	AcceptsStarted   uint64
 	AcceptsAccepted  uint64
 	AcceptsFailed    uint64
-	Socket           SocketMetrics
-	NetReport        NetReportMetrics
+	// KnockRefused counts incoming ClientHellos refused for a missing or
+	// invalid SNI knock ([WithSNIKnock]).
+	KnockRefused uint64
+	// KnockReplayed counts incoming ClientHellos with a valid knock refused
+	// because the same key share was seen before (a replay).
+	KnockReplayed uint64
+	// RelayPathsRetired counts connections whose relay path was retired
+	// after a stable direct route, RelayPathsReopened the returns to a
+	// retired relay path ([WithRetireRelayPathAfter]).
+	RelayPathsRetired  uint64
+	RelayPathsReopened uint64
+	Socket             SocketMetrics
+	NetReport          NetReportMetrics
 }
 
 // SocketMetrics is a snapshot of endpoint magic-socket datagram counters.
 type SocketMetrics struct {
-	UpdateDirectAddrs           uint64
-	SendIPv4                    uint64
-	SendIPv6                    uint64
-	SendRelay                   uint64
-	SendCustom                  uint64
-	SendEndpointID              uint64
-	SendBlackholed              uint64
-	RecvDataIPv4                uint64
-	RecvDataIPv6                uint64
-	RecvDataRelay               uint64
-	RecvDataCustom              uint64
-	RecvDatagrams               uint64
+	UpdateDirectAddrs uint64
+	SendIPv4          uint64
+	SendIPv6          uint64
+	SendRelay         uint64
+	SendCustom        uint64
+	SendEndpointID    uint64
+	SendBlackholed    uint64
+	RecvDataIPv4      uint64
+	RecvDataIPv6      uint64
+	RecvDataRelay     uint64
+	RecvDataCustom    uint64
+	RecvDatagrams     uint64
+	// RecvRelayRefused counts relay frames dropped on arrival because their
+	// source failed [WithRelayAdmission].
+	RecvRelayRefused            uint64
 	RelayHomeChange             uint64
 	HolepunchAttempts           uint64
 	PathsDirect                 uint64
@@ -76,6 +90,10 @@ func (m Metrics) Snapshot() metrics.Snapshot {
 		"accepts_started":                             m.AcceptsStarted,
 		"accepts_accepted":                            m.AcceptsAccepted,
 		"accepts_failed":                              m.AcceptsFailed,
+		"knock_refused":                               m.KnockRefused,
+		"knock_replayed":                              m.KnockReplayed,
+		"relay_paths_retired":                         m.RelayPathsRetired,
+		"relay_paths_reopened":                        m.RelayPathsReopened,
 		"socket_update_direct_addrs":                  m.Socket.UpdateDirectAddrs,
 		"socket_send_ipv4":                            m.Socket.SendIPv4,
 		"socket_send_ipv6":                            m.Socket.SendIPv6,
@@ -88,6 +106,7 @@ func (m Metrics) Snapshot() metrics.Snapshot {
 		"socket_recv_data_relay":                      m.Socket.RecvDataRelay,
 		"socket_recv_data_custom":                     m.Socket.RecvDataCustom,
 		"socket_recv_datagrams":                       m.Socket.RecvDatagrams,
+		"socket_recv_relay_refused":                   m.Socket.RecvRelayRefused,
 		"socket_relay_home_change":                    m.Socket.RelayHomeChange,
 		"socket_holepunch_attempts":                   m.Socket.HolepunchAttempts,
 		"socket_paths_direct":                         m.Socket.PathsDirect,
@@ -133,17 +152,25 @@ type endpointMetrics struct {
 	netReportPortmapAttempts               atomic.Uint64
 	netReportPortmapExternalAddressUpdated atomic.Uint64
 	netReportFailed                        atomic.Uint64
+	knockRefused                           atomic.Uint64
+	knockReplayed                          atomic.Uint64
+	relayPathsRetired                      atomic.Uint64
+	relayPathsReopened                     atomic.Uint64
 }
 
 func (m *endpointMetrics) snapshot(socketMetrics SocketMetrics) Metrics {
 	return Metrics{
-		ConnectsStarted:  m.connectsStarted.Load(),
-		ConnectsAccepted: m.connectsAccepted.Load(),
-		ConnectsFailed:   m.connectsFailed.Load(),
-		AcceptsStarted:   m.acceptsStarted.Load(),
-		AcceptsAccepted:  m.acceptsAccepted.Load(),
-		AcceptsFailed:    m.acceptsFailed.Load(),
-		Socket:           socketMetrics,
+		ConnectsStarted:    m.connectsStarted.Load(),
+		ConnectsAccepted:   m.connectsAccepted.Load(),
+		ConnectsFailed:     m.connectsFailed.Load(),
+		AcceptsStarted:     m.acceptsStarted.Load(),
+		AcceptsAccepted:    m.acceptsAccepted.Load(),
+		AcceptsFailed:      m.acceptsFailed.Load(),
+		KnockRefused:       m.knockRefused.Load(),
+		KnockReplayed:      m.knockReplayed.Load(),
+		RelayPathsRetired:  m.relayPathsRetired.Load(),
+		RelayPathsReopened: m.relayPathsReopened.Load(),
+		Socket:             socketMetrics,
 		NetReport: NetReportMetrics{
 			Reports:                       m.netReportReports.Load(),
 			ReportsFull:                   m.netReportReportsFull.Load(),
@@ -177,6 +204,7 @@ func socketMetricsFromInternal(s socket.MetricsSnapshot) SocketMetrics {
 		RecvDataRelay:               s.RelayRecv,
 		RecvDataCustom:              s.CustomRecv,
 		RecvDatagrams:               s.RecvDatagrams,
+		RecvRelayRefused:            s.RelayRecvRefused,
 		RelayHomeChange:             s.RelayHomeChange,
 		HolepunchAttempts:           s.HolepunchAttempts,
 		PathsDirect:                 s.PathsDirect,

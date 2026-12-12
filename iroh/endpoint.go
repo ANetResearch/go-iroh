@@ -53,7 +53,23 @@ type Endpoint struct {
 	quicConf     *quic.Config
 	keyLogWriter io.Writer
 	keyExchange  KeyExchangePolicy
-	sessionCache *SessionCache
+	sessionCache *SessionCache // nil with WithoutSessionResumption
+	noResumption bool
+	sniKnock     bool
+	// knockSeen refuses replayed ClientHellos under WithSNIKnock.
+	knockSeen *knockReplayCache
+	// candidateFilter, when set, decides which local addresses Addr reports
+	// and NAT traversal advertises (WithCandidateFilter).
+	candidateFilter func(netip.AddrPort) bool
+	// outbound counts dials and dialed connections per remote; such remotes
+	// pass the relay admission (WithRelayAdmission).
+	outbound outboundSet
+	// retireRelayAfter is WithRetireRelayPathAfter's duration, or zero.
+	retireRelayAfter time.Duration
+	// knockClock and knockName are test hooks for the SNI knock: the clock
+	// both sides use, and a client name in place of the computed knock.
+	knockClock func() time.Time
+	knockName  func(want key.EndpointID, keyShareData []byte) string
 	disableIP    bool
 	relayFirst   bool
 	verifySource func(net.Addr) bool
@@ -145,6 +161,12 @@ type config struct {
 	hooks            []EndpointHooks
 	custom           []CustomTransport
 	proxy            func(*url.URL) (*url.URL, error)
+	noResumption     bool
+	sniKnock         bool
+	candidateFilter  func(netip.AddrPort) bool
+	relayAdmission   func(key.EndpointID) bool
+	relayDial        func(ctx context.Context, network, addr string) (net.Conn, error)
+	retireRelayAfter time.Duration
 }
 
 // Option configures an [Endpoint] at [Bind] time.
@@ -483,6 +505,45 @@ func withLocalInterfaceAddrs(fn func() []netip.Addr) Option {
 	}
 }
 
+// WithCandidateFilter restricts the endpoint's own direct addresses that leave
+// it: those reported by [Endpoint.Addr] and [Endpoint.WatchAddr], and the NAT
+// traversal candidates advertised to peers (QNT ADD_ADDRESS and REACH_OUT
+// frames). f is called with each candidate, whatever its source (the bound
+// address, interface addresses, net report reflexive addresses, port mappings
+// and [Endpoint.AddExternalAddr]), and an address is used only if it returns
+// true. Without a filter every candidate is used.
+//
+// Use it to keep LAN, container and VPN addresses from peers. f must be fast,
+// must not block, and may be called concurrently. Remote addresses a peer
+// advertises are judged by [WithPathFilter] instead.
+func WithCandidateFilter(f func(netip.AddrPort) bool) Option {
+	return func(c *config) error {
+		c.candidateFilter = f
+		return nil
+	}
+}
+
+// candidateAllowed reports whether the candidate filter lets addr leave the
+// endpoint.
+func (e *Endpoint) candidateAllowed(addr netip.AddrPort) bool {
+	return e.candidateFilter == nil || e.candidateFilter(addr)
+}
+
+// WithoutSessionResumption turns off TLS session resumption and 0-RTT on both
+// sides of every connection of the endpoint. As a server it issues no session
+// tickets and refuses 0-RTT early data; as a client it keeps no session cache,
+// so every dial is a full handshake and no stream data travels as 0-RTT.
+//
+// 0-RTT data can be replayed by an on-path observer. Without resumption, a
+// repeated dial costs one round trip more before its first stream: the stream
+// that would have travelled as 0-RTT waits for the handshake instead.
+func WithoutSessionResumption() Option {
+	return func(c *config) error {
+		c.noResumption = true
+		return nil
+	}
+}
+
 // WithKeyLogWriter writes TLS traffic secrets for direct peer QUIC handshakes
 // in NSS SSLKEYLOGFILE format. It is for debugging only; writing these secrets
 // compromises connection confidentiality.
@@ -634,6 +695,15 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 	if c.netReportEvery == 0 {
 		c.netReportEvery = 5 * time.Minute
 	}
+	if c.sniKnock {
+		switch c.keyExchange {
+		case KeyExchangeDefault:
+			c.keyExchange = KeyExchangePQOnly
+		case KeyExchangePQOnly:
+		default:
+			return nil, errors.New("iroh: WithSNIKnock requires KeyExchangePQOnly")
+		}
+	}
 	if !c.haveKey {
 		sk, err := key.GenerateSecretKey()
 		if err != nil {
@@ -662,7 +732,7 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 		// session. Allow0RTT is ignored for dialed connections, so sharing this
 		// config with Connect is safe. Mirrors the Rust server enabling early
 		// data with max_early_data_size = u32::MAX (iroh/src/tls.rs:118).
-		Allow0RTT: true,
+		Allow0RTT: !c.noResumption,
 		// Remember the server's NEW_TOKEN frames so a resuming dial can present a
 		// validation token. Without it the server cannot validate the client's
 		// address ahead of the handshake and rejects 0-RTT. Tokens are keyed by
@@ -672,6 +742,13 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 		// The first path is checked in afterHandshake, which installs the
 		// per-connection filter; until then qng refuses every other path.
 		RequirePathFilter: c.pathFilter != nil,
+		// NAT traversal stays held until the AfterHandshake hooks accept the
+		// connection (afterHandshake releases it), so a peer the hooks refuse
+		// learns no candidate address and receives no probe.
+		HoldNATTraversal: true,
+	}
+	if c.retireRelayAfter > 0 {
+		quicConf.MigrationAckTimeout = RelayFailoverAckTimeout
 	}
 	if c.transportConfig != nil {
 		if c.transportConfig.KeepAlivePeriod != 0 {
@@ -694,14 +771,21 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 	sock := socket.NewSocket()
 
 	var relayActor *socket.RelayActor
+	var admitter *relayAdmitter
 	relayMap := c.relayMode.Map()
 	if !relayMap.IsEmpty() {
-		relayActor = socket.NewRelayActor(socket.RelayActorConfig{
+		rcfg := socket.RelayActorConfig{
 			SecretKey:          c.secretKey,
 			Map:                relayMap,
 			Proxy:              c.proxy,
 			MinProtocolVersion: c.minRelayProtocolVersion,
-		})
+			DialContext:        c.relayDial,
+		}
+		if c.relayAdmission != nil {
+			admitter = &relayAdmitter{admit: c.relayAdmission}
+			rcfg.Admit = admitter.allow
+		}
+		relayActor = socket.NewRelayActor(rcfg)
 	}
 
 	custom := customTransportAdapters(c.custom)
@@ -732,7 +816,11 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 		quicConf:     quicConf,
 		keyLogWriter: c.keyLogWriter,
 		keyExchange:  c.keyExchange,
-		sessionCache: NewSessionCache(),
+		noResumption: c.noResumption,
+		sniKnock:     c.sniKnock,
+		knockSeen:    newKnockReplayCache(knockReplayCapacity),
+		candidateFilter: c.candidateFilter,
+		retireRelayAfter: c.retireRelayAfter,
 		// A nil udp means there is no IP transport (relay-only bind, or the js
 		// build where bindPacketConn never returns a socket), so IP addresses
 		// must not be advertised regardless of the requested disableIP.
@@ -750,6 +838,9 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 		acceptReady:         make(chan struct{}, 1),
 		admissions:          admissions{max: maxAdmitting},
 		stableIDs:           make(map[*quic.Conn]uint64),
+	}
+	if !c.noResumption {
+		ep.sessionCache = NewSessionCache()
 	}
 	if ep.localInterfaceAddrs == nil {
 		ep.localInterfaceAddrs = hostInterfaceAddrs
@@ -812,6 +903,9 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 	if c.natPMP {
 		go ep.runNATPMP(serveCtx, c.natPMPGateway, c.natPMPPort)
 	}
+	if admitter != nil {
+		admitter.ep.Store(ep)
+	}
 	return ep, nil
 }
 
@@ -837,6 +931,9 @@ func endpointNetReportRunner(c config, relayMap *relay.Map, dialer netreport.QAD
 	}
 	client := netreport.NewClient(relayMap)
 	client = client.WithProxy(c.proxy)
+	if c.relayDial != nil {
+		client = client.WithDialContext(c.relayDial)
+	}
 	if dialer != nil {
 		client = client.WithQADDialer(dialer)
 	}
@@ -878,6 +975,10 @@ func (e *Endpoint) startListener() error {
 		return err
 	}
 	serverTLS.KeyLogWriter = e.keyLogWriter
+	serverTLS.SessionTicketsDisabled = e.noResumption
+	if e.sniKnock {
+		e.knockServerConfig(serverTLS)
+	}
 	ln, err := e.transport.ListenEarly(serverTLS, e.quicConf)
 	if err != nil {
 		return fmt.Errorf("iroh: listen: %w", err)
@@ -1036,14 +1137,16 @@ func (e *Endpoint) localNATTraversalCandidates() []netip.AddrPort {
 	if e.disableIP {
 		return addrs
 	}
-	if addr, ok := canonicalNATTraversalCandidate(e.LocalAddr()); ok {
+	if addr, ok := canonicalNATTraversalCandidate(e.LocalAddr()); ok && e.candidateAllowed(addr) {
 		addrs = appendUniqueNATTraversalCandidate(addrs, addr)
 	}
 	e.mu.Lock()
 	external := e.externalNATLocked()
 	e.mu.Unlock()
 	for _, addr := range external {
-		addrs = appendUniqueNATTraversalCandidate(addrs, addr)
+		if e.candidateAllowed(addr) {
+			addrs = appendUniqueNATTraversalCandidate(addrs, addr)
+		}
 	}
 	return addrs
 }
@@ -1315,7 +1418,7 @@ func (e *Endpoint) Addr() netaddr.EndpointAddr {
 		// interface on that host". Advertising it gives peers a target that
 		// resolves to their own loopback, and it makes NAT traversal probes
 		// arrive from a source the connection does not recognize.
-		if addr, ok := canonicalNATTraversalCandidate(e.LocalAddr()); ok {
+		if addr, ok := canonicalNATTraversalCandidate(e.LocalAddr()); ok && e.candidateAllowed(addr) {
 			a = a.WithIP(addr)
 		}
 	}
@@ -1324,7 +1427,9 @@ func (e *Endpoint) Addr() netaddr.EndpointAddr {
 	e.mu.Unlock()
 	if !e.disableIP {
 		for _, addr := range external {
-			a = a.WithIP(addr)
+			if e.candidateAllowed(addr) {
+				a = a.WithIP(addr)
+			}
 		}
 	}
 	for _, addr := range e.localCustomAddrs(context.Background()) {
@@ -1362,11 +1467,13 @@ func endpointAddrEqual(a, b netaddr.EndpointAddr) bool {
 func (e *Endpoint) addrLocked() netaddr.EndpointAddr {
 	a := netaddr.NewEndpointAddr(e.ID())
 	if !e.disableIP {
-		if addr, ok := canonicalNATTraversalCandidate(e.LocalAddr()); ok {
+		if addr, ok := canonicalNATTraversalCandidate(e.LocalAddr()); ok && e.candidateAllowed(addr) {
 			a = a.WithIP(addr)
 		}
 		for _, addr := range e.externalNATLocked() {
-			a = a.WithIP(addr)
+			if e.candidateAllowed(addr) {
+				a = a.WithIP(addr)
+			}
 		}
 	}
 	for _, addr := range e.localCustomAddrs(context.Background()) {
@@ -1596,7 +1703,24 @@ func (e *Endpoint) connectEarly(ctx context.Context, addr netaddr.EndpointAddr, 
 	if err := e.beforeConnect(ctx, addr, alpn); err != nil {
 		return nil, err
 	}
+	// The dialed endpoint passes the relay admission while the dial and the
+	// connection it yields last.
+	endOutbound := e.outbound.add(addr.ID)
+	connecting, err := e.connectEarlyTracked(ctx, addr, alpn)
+	if err != nil {
+		endOutbound()
+		return nil, err
+	}
+	go func() {
+		<-connecting.qc.Context().Done()
+		endOutbound()
+	}()
+	return connecting, nil
+}
 
+// connectEarlyTracked is connectEarly after the BeforeConnect hooks, while the
+// dial is counted in e.outbound.
+func (e *Endpoint) connectEarlyTracked(ctx context.Context, addr netaddr.EndpointAddr, alpn string) (*Connecting, error) {
 	dials := e.dialTargets(addr)
 	if len(dials) == 0 {
 		// Nothing to dial: this is the bare-ID case WithAddressLookup exists
@@ -1613,11 +1737,18 @@ func (e *Endpoint) connectEarly(ctx context.Context, addr netaddr.EndpointAddr, 
 		return nil, ErrNoAddress
 	}
 
-	clientTLS, err := clientTLSConfigWithCurves(e.secretKey, addr.ID, []string{alpn}, e.sessionCache, e.keyExchange.curves())
+	var cache itls.ClientSessionCache // a nil *SessionCache must stay a nil interface
+	if e.sessionCache != nil {
+		cache = e.sessionCache
+	}
+	clientTLS, err := clientTLSConfigWithCurves(e.secretKey, addr.ID, []string{alpn}, cache, e.keyExchange.curves())
 	if err != nil {
 		return nil, err
 	}
 	clientTLS.KeyLogWriter = e.keyLogWriter
+	if e.sniKnock {
+		e.knockClientConfig(clientTLS, addr.ID)
+	}
 
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
@@ -2058,6 +2189,11 @@ func (e *Endpoint) afterHandshake(ctx context.Context, conn *Conn) error {
 			return err
 		}
 	}
+	// Every hook accepted the peer: it may now learn this endpoint's
+	// candidate addresses and receive NAT traversal probes.
+	conn.releaseNATTraversal()
+	conn.retireAfter.Store(int64(e.retireRelayAfter))
+	e.watchRelayRetirement(conn)
 	return nil
 }
 
@@ -2115,6 +2251,10 @@ func (e *Endpoint) registerConn(remote key.EndpointID, qc *quic.Conn, remoteAddr
 			qc.SetMigrationFallbackRemote(net.UDPAddrFromAddrPort(m.AddrPort()))
 			break
 		}
+	} else if pathAddr.Kind() == socket.AddrRelay && e.retireRelayAfter > 0 {
+		// The connection runs over the relay: that is the fallback when a
+		// direct route it moves onto fails, on the accepting side too.
+		qc.SetMigrationFallbackRemote(qc.RemoteAddr())
 	}
 	_, actor := e.remotes.AddConnectionActor(remote, adapter)
 	go func() {
@@ -2135,6 +2275,11 @@ func (e *Endpoint) registerConn(remote key.EndpointID, qc *quic.Conn, remoteAddr
 	// ADD_ADDRESS lands after a relay-won dial. The server side of QNT
 	// receives no ADD_ADDRESS and parks here until the connection closes.
 	go func() {
+		select {
+		case <-adapter.natReleased:
+		case <-qc.Context().Done():
+			return
+		}
 		select {
 		case <-qc.NATTraversalRemoteAddrsReady():
 			if actor.TriggerHolepunchConn(adapter) == nil {

@@ -18,6 +18,7 @@ type Metrics struct {
 	recvDatagrams               atomic.Uint64
 	relayHomeChange             atomic.Uint64
 	relayRateLimited            atomic.Uint64
+	relayRecvRefused            atomic.Uint64
 	holepunchAttempts           atomic.Uint64
 	pathsDirect                 atomic.Uint64
 	pathsRelay                  atomic.Uint64
@@ -50,6 +51,7 @@ type MetricsSnapshot struct {
 	RecvDatagrams               uint64
 	RelayHomeChange             uint64
 	RelayRateLimited            uint64
+	RelayRecvRefused            uint64
 	HolepunchAttempts           uint64
 	PathsDirect                 uint64
 	PathsRelay                  uint64
@@ -85,6 +87,7 @@ func (m *Metrics) snapshot() MetricsSnapshot {
 		RecvDatagrams:               m.recvDatagrams.Load(),
 		RelayHomeChange:             m.relayHomeChange.Load(),
 		RelayRateLimited:            m.relayRateLimited.Load(),
+		RelayRecvRefused:            m.relayRecvRefused.Load(),
 		HolepunchAttempts:           m.holepunchAttempts.Load(),
 		PathsDirect:                 m.pathsDirect.Load(),
 		PathsRelay:                  m.pathsRelay.Load(),

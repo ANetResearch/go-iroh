@@ -55,6 +55,13 @@ type Options struct {
 	// MinProtocolVersion is the minimum relay protocol version to offer and
 	// accept. Zero defaults to [relayproto.ProtocolOldest].
 	MinProtocolVersion relayproto.ProtocolVersion
+	// DialContext, if not nil, opens the TCP connection to the relay (to
+	// addr, the relay's host:port) in place of a net.Dialer, for ws and wss
+	// alike; TLS still runs on top of the returned connection. It lets the
+	// caller resolve the relay host itself and check the address it
+	// connects to. It is not used for a relay reached through a proxy (the
+	// proxy is dialled directly), nor when HTTPClient is set.
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // Client is a connected relay client. It is not safe for concurrent use by
@@ -83,7 +90,7 @@ func Connect(ctx context.Context, u netaddr.RelayURL, opts Options) (*Client, er
 
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
-		httpClient = keyMaterialHTTPClient(opts.SecretKey, opts.TLSConfig, opts.Proxy)
+		httpClient = keyMaterialHTTPClient(opts.SecretKey, opts.TLSConfig, opts.Proxy, opts.DialContext)
 	}
 
 	minVersion := opts.MinProtocolVersion
@@ -135,14 +142,24 @@ func Connect(ctx context.Context, u netaddr.RelayURL, opts Options) (*Client, er
 	return c, nil
 }
 
-func keyMaterialHTTPClient(sk key.SecretKey, config *tls.Config, proxy func(*url.URL) (*url.URL, error)) *http.Client {
-	return &http.Client{Transport: keyMaterialTransport{secretKey: sk, tlsConfig: config, proxy: proxy}}
+func keyMaterialHTTPClient(sk key.SecretKey, config *tls.Config, proxy func(*url.URL) (*url.URL, error), dial func(ctx context.Context, network, addr string) (net.Conn, error)) *http.Client {
+	return &http.Client{Transport: keyMaterialTransport{secretKey: sk, tlsConfig: config, proxy: proxy, dial: dial}}
 }
 
 type keyMaterialTransport struct {
 	secretKey key.SecretKey
 	tlsConfig *tls.Config
 	proxy     func(*url.URL) (*url.URL, error)
+	dial      func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+// dialDirect opens the TCP connection to the relay itself, through the
+// caller's DialContext when one is set.
+func (t keyMaterialTransport) dialDirect(ctx context.Context, network, addr string) (net.Conn, error) {
+	if t.dial != nil {
+		return t.dial(ctx, network, addr)
+	}
+	return (&net.Dialer{}).DialContext(ctx, network, addr)
 }
 
 func (t keyMaterialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -161,8 +178,10 @@ func (t keyMaterialTransport) RoundTrip(req *http.Request) (*http.Response, erro
 			if proxy != nil {
 				return dialProxy(ctx, proxy, addr, t.tlsConfig)
 			}
-			return (&net.Dialer{}).DialContext(ctx, network, addr)
+			return t.dialDirect(ctx, network, addr)
 		}
+	} else if t.dial != nil {
+		tr.DialContext = t.dialDirect
 	}
 	tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		tlsConfig := t.tlsConfig
@@ -190,6 +209,16 @@ func (t keyMaterialTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		}
 		if proxy != nil {
 			conn, err = dialProxy(ctx, proxy, addr, tlsConfig)
+			if err == nil {
+				tlsConn := tls.Client(conn, tlsConfig)
+				if err = tlsConn.HandshakeContext(ctx); err != nil {
+					conn.Close()
+				} else {
+					conn = tlsConn
+				}
+			}
+		} else if t.dial != nil {
+			conn, err = t.dial(ctx, network, addr)
 			if err == nil {
 				tlsConn := tls.Client(conn, tlsConfig)
 				if err = tlsConn.HandshakeContext(ctx); err != nil {

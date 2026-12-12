@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	quic "github.com/tmc/go-iroh/internal/qng"
@@ -162,6 +163,11 @@ type Conn struct {
 
 	pathState *socket.RemoteStateActor
 	pathConn  *connAdapter
+	// retireAfter is the endpoint's WithRetireRelayPathAfter duration in
+	// nanoseconds, stored once the AfterHandshake hooks accepted the
+	// connection. On the 0-RTT paths the hooks run on another goroutine while
+	// the application already holds the Conn, hence the atomic.
+	retireAfter atomic.Int64
 }
 
 // resolveIdentity populates remoteID and alpn from the completed handshake the
@@ -174,6 +180,16 @@ func (c *Conn) resolveIdentity() {
 	c.resolveOnce.Do(func() {
 		c.remoteID, c.alpn = c.resolve()
 	})
+}
+
+// releaseNATTraversal lets NAT traversal start on c once the AfterHandshake
+// hooks accepted it.
+func (c *Conn) releaseNATTraversal() {
+	if c.pathConn != nil {
+		c.pathConn.releaseNAT()
+		return
+	}
+	c.qc.ReleaseNATTraversal()
 }
 
 // ConnStats is a snapshot of connection statistics.
@@ -701,14 +717,41 @@ func (c streamConn) Close() error {
 type connAdapter struct {
 	qc   *quic.Conn
 	addr socket.Addr
+	// natReleased is closed once the AfterHandshake hooks accepted the
+	// connection and NAT traversal was released.
+	natReleased chan struct{}
+	releaseOnce sync.Once
 }
 
 // newConnAdapter wraps qc for the per-remote actor. addr is the connection's
 // transport path, classified by the endpoint (a real IP for a direct path, a
 // relay address for a relay path).
 func newConnAdapter(qc *quic.Conn, addr socket.Addr) *connAdapter {
-	return &connAdapter{qc: qc, addr: addr}
+	return &connAdapter{qc: qc, addr: addr, natReleased: make(chan struct{})}
 }
+
+// releaseNAT releases the connection's NAT traversal (see
+// quic.Config.HoldNATTraversal) and unblocks the hole punch waiting on it.
+func (a *connAdapter) releaseNAT() {
+	a.releaseOnce.Do(func() {
+		a.qc.ReleaseNATTraversal()
+		close(a.natReleased)
+	})
+}
+
+// natHeld reports whether NAT traversal is still held for the connection.
+func (a *connAdapter) natHeld() bool {
+	select {
+	case <-a.natReleased:
+		return false
+	default:
+		return true
+	}
+}
+
+// errNATTraversalHeld is returned by path operations before the
+// AfterHandshake hooks accepted the connection.
+var errNATTraversalHeld = errors.New("iroh: nat traversal held until the handshake hooks accept the peer")
 
 // SmoothedRTT returns the connection's active-path smoothed RTT. qng negotiates
 // multipath, but this adapter still exposes the connection-level active-path RTT
@@ -826,6 +869,9 @@ func (a *connAdapter) AddRemoteNATTraversalAddress(addr netip.AddrPort) error {
 // OpenPath opens and validates one qng multipath path over the connection's
 // existing MagicConn socket.
 func (a *connAdapter) OpenPath(ctx context.Context) error {
+	if a.natHeld() {
+		return errNATTraversalHeld
+	}
 	for {
 		p, err := a.qc.OpenPath(nil)
 		if err == nil {

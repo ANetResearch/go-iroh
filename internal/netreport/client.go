@@ -42,6 +42,9 @@ type Client struct {
 	// tlsConfig overrides TLS verification for HTTPS probes (used in tests).
 	tlsConfig *tls.Config
 	proxy     func(*url.URL) (*url.URL, error)
+	// dial, if non-nil, opens the TCP connections of HTTP probes that do not
+	// go through a proxy; see WithDialContext.
+	dial func(ctx context.Context, network, addr string) (net.Conn, error)
 	// qadTLS supplies the QAD QUIC TLS verification policy. If nil, the relay's
 	// WebPKI certificate is verified against the system roots. Tests set a
 	// config with InsecureSkipVerify to trust a self-signed relay.
@@ -83,6 +86,15 @@ func (c *Client) WithDNSResolver(r *net.Resolver) *Client {
 // tests to trust self-signed relay certificates.
 func (c *Client) WithTLSConfig(cfg *tls.Config) *Client {
 	c.tlsConfig = cfg
+	return c
+}
+
+// WithDialContext makes HTTP net report probes (the HTTPS latency probe and
+// the captive portal check) open their TCP connections with dial instead of a
+// net.Dialer, except for a probe that goes through a proxy. QAD probes are
+// not affected.
+func (c *Client) WithDialContext(dial func(ctx context.Context, network, addr string) (net.Conn, error)) *Client {
+	c.dial = dial
 	return c
 }
 
@@ -213,7 +225,7 @@ func (c *Client) runProbes(ctx context.Context, relayMap *relay.Map, report *Rep
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r, err := runHTTPSProbe(probeCtx, cfg.URL, c.tlsConfig, c.proxy)
+			r, err := runHTTPSProbeDial(probeCtx, cfg.URL, c.tlsConfig, c.proxy, c.dial)
 			if err == nil {
 				add(r)
 			}
@@ -350,7 +362,7 @@ func (c *Client) runCaptivePortal(ctx context.Context, relayMap *relay.Map, repo
 	cpCtx, cancel := context.WithTimeout(ctx, captivePortalTimeout)
 	defer cancel()
 
-	has, err := checkCaptivePortal(cpCtx, urls[0], c.tlsConfig, c.proxy)
+	has, err := checkCaptivePortalDial(cpCtx, urls[0], c.tlsConfig, c.proxy, c.dial)
 	if err != nil {
 		return
 	}

@@ -1,0 +1,103 @@
+name: anet
+
+# Gating workflow of the ANet fork (ANET.md, "Continuous integration").
+# The upstream workflow ci.yml is kept unchanged.
+
+on:
+  push:
+    branches: [anet, 'wp/**']
+  pull_request:
+    branches: [anet]
+  workflow_dispatch:
+    inputs:
+      lab:
+        description: Run the Go-to-Go netbench lab suite on the self-hosted lab runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: anet-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.6'
+          cache-dependency-path: go.sum
+      - name: Configure UDP buffers
+        run: |
+          sudo sysctl -w net.core.rmem_max=7500000
+          sudo sysctl -w net.core.wmem_max=7500000
+      - name: Check formatting
+        # Upstream v0.6.1 files that are not gofmt-clean are left as they are
+        # (ANET.md); every other file must be formatted.
+        run: |
+          exceptions='internal/qng/connection.go
+          internal/qng/internal/ackhandler/sent_packet_handler.go
+          internal/qng/packet_unpacker.go
+          internal/qng/qnt_packer_test.go
+          iroh/endpoint.go'
+          unformatted=$(git ls-files '*.go' ':!:internal/itls/tls/**' | xargs gofmt -l |
+            grep -vxF "$(printf '%s\n' $exceptions)" || true)
+          test -z "$unformatted" || {
+            printf 'unformatted Go files:\n%s\n' "$unformatted" >&2
+            exit 1
+          }
+      - name: Check module files
+        run: |
+          go mod tidy -diff
+          go mod verify
+      - name: Static analysis
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@v0.7.0
+          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          go vet ./...
+          staticcheck ./...
+          govulncheck ./...
+      - name: Build without cgo
+        env:
+          CGO_ENABLED: 0
+        run: go build ./...
+      - name: Tests with the race detector
+        run: go test -race -count=1 -timeout 30m ./...
+      - name: Timing and long-transfer tests without the race detector
+        # TestKeyUpdateOneGiB (R8) skips itself under -race, and
+        # TestRelayPathRetirement enforces the F10 5 s black-hole bound only
+        # without it.
+        run: go test -count=1 -timeout 15m -run 'TestKeyUpdateOneGiB|TestLossDial|TestRelayPathRetirement' ./iroh
+
+  lab:
+    # The netbench namespace lab needs password-less sudo for ip, iptables
+    # and tc, and the lab lock of the research host.
+    if: github.event_name == 'workflow_dispatch' && inputs.lab
+    needs: test
+    runs-on: [self-hosted, netbench-lab]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: go-iroh
+      - uses: actions/checkout@v6
+        with:
+          repository: ANetResearch/ANet
+          path: anet
+          token: ${{ secrets.ANET_READ_TOKEN }}
+      - name: Go-to-Go lab suite
+        env:
+          NETBENCH_DIR: ${{ github.workspace }}/anet/tools/netbench
+          OUT_DIR: ${{ github.workspace }}/lab-results
+          LAB_LOCK: ${{ vars.NETBENCH_LAB_LOCK }}
+        run: sh go-iroh/scripts/anet-lab.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lab-results
+          path: lab-results

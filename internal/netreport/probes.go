@@ -21,11 +21,17 @@ import (
 // tlsConfig, if non-nil, overrides TLS verification (used in tests with
 // self-signed certs).
 func runHTTPSProbe(ctx context.Context, relayURL netaddr.RelayURL, tlsConfig *tls.Config, proxy func(*url.URL) (*url.URL, error)) (*probeReport, error) {
+	return runHTTPSProbeDial(ctx, relayURL, tlsConfig, proxy, nil)
+}
+
+// runHTTPSProbeDial is runHTTPSProbe with the TCP dialer of
+// [Client.WithDialContext].
+func runHTTPSProbeDial(ctx context.Context, relayURL netaddr.RelayURL, tlsConfig *tls.Config, proxy func(*url.URL) (*url.URL, error), dial dialFunc) (*probeReport, error) {
 	probeURL, err := joinPath(relayURL, relay.RelayProbeRelativePath)
 	if err != nil {
 		return nil, err
 	}
-	client := newProbeClient(tlsConfig, proxy)
+	client := newProbeClientDial(tlsConfig, proxy, dial, probeURL)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
 	if err != nil {
@@ -55,6 +61,12 @@ func runHTTPSProbe(ctx context.Context, relayURL netaddr.RelayURL, tlsConfig *tl
 // assumed. It follows no redirects. Mirrors check_captive_portal
 // (iroh/src/net_report/reportgen.rs:614).
 func checkCaptivePortal(ctx context.Context, relay netaddr.RelayURL, tlsConfig *tls.Config, proxy func(*url.URL) (*url.URL, error)) (bool, error) {
+	return checkCaptivePortalDial(ctx, relay, tlsConfig, proxy, nil)
+}
+
+// checkCaptivePortalDial is checkCaptivePortal with the TCP dialer of
+// [Client.WithDialContext].
+func checkCaptivePortalDial(ctx context.Context, relay netaddr.RelayURL, tlsConfig *tls.Config, proxy func(*url.URL) (*url.URL, error), dial dialFunc) (bool, error) {
 	host := relay.Host()
 	if host == "" {
 		return false, fmt.Errorf("captive portal: %w", errMissingHost)
@@ -70,7 +82,7 @@ func checkCaptivePortal(ctx context.Context, relay netaddr.RelayURL, tlsConfig *
 	}
 	portalURL := "http://" + authority + captivePortalPath
 
-	client := newProbeClient(tlsConfig, proxy)
+	client := newProbeClientDial(tlsConfig, proxy, dial, portalURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, portalURL, nil)
 	if err != nil {
 		return false, fmt.Errorf("build request: %w", err)
@@ -110,8 +122,21 @@ func joinPath(relay netaddr.RelayURL, path string) (string, error) {
 // newProbeClient builds an HTTP client that never follows redirects and
 // disables keep-alives, mirroring the one-shot probe clients in reportgen.rs.
 func newProbeClient(tlsConfig *tls.Config, proxy func(*url.URL) (*url.URL, error)) *http.Client {
+	return newProbeClientDial(tlsConfig, proxy, nil, "")
+}
+
+// dialFunc opens a TCP connection, as net.Dialer.DialContext does.
+type dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// newProbeClientDial is newProbeClient whose transport dials target with
+// dial, unless the proxy function routes target through a proxy, which is
+// then dialled directly.
+func newProbeClientDial(tlsConfig *tls.Config, proxy func(*url.URL) (*url.URL, error), dial dialFunc, target string) *http.Client {
 	transport := &http.Transport{
 		DisableKeepAlives: true,
+	}
+	if dial != nil && !probeProxied(proxy, target) {
+		transport.DialContext = dial
 	}
 	if proxy != nil {
 		transport.Proxy = func(req *http.Request) (*url.URL, error) {
@@ -127,6 +152,19 @@ func newProbeClient(tlsConfig *tls.Config, proxy func(*url.URL) (*url.URL, error
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+// probeProxied reports whether proxy routes target through a proxy.
+func probeProxied(proxy func(*url.URL) (*url.URL, error), target string) bool {
+	if proxy == nil {
+		return false
+	}
+	u, err := url.Parse(target)
+	if err != nil {
+		return true
+	}
+	p, err := proxy(u)
+	return err != nil || p != nil
 }
 
 // drain reads and discards up to limit bytes from r.

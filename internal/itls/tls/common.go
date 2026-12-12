@@ -496,6 +496,14 @@ type ClientHelloInfo struct {
 	// to a HelloRetryRequest message.
 	HelloRetryRequest bool
 
+	// KeyShareData is the extension_data of the ClientHello's key_share
+	// extension exactly as received (RFC 8446, Section 4.2.8: the 2-byte
+	// client_shares length and every KeyShareEntry), or nil when the
+	// extension is absent. go-iroh fork addition: a server can bind a check of
+	// the server name to the client's key share (see
+	// Config.ServerNameFromKeyShares).
+	KeyShareData []byte
+
 	// config is embedded by the GetCertificate or GetConfigForClient caller,
 	// for use with SupportsCertificate.
 	config *Config
@@ -632,6 +640,16 @@ type Config struct {
 	//
 	// Once a Certificate is returned it should not be modified.
 	GetClientCertificate func(*CertificateRequestInfo) (*Certificate, error)
+
+	// ServerNameFromKeyShares, if not nil, sets the server_name of a client's
+	// TLS 1.3 ClientHello after its key shares have been generated. It
+	// receives the key_share extension_data the ClientHello will carry (RFC
+	// 8446, Section 4.2.8) and returns the name to send in place of
+	// ServerName; ServerName still keys the session cache. It is not called
+	// again for a ClientHello sent after a HelloRetryRequest. go-iroh fork
+	// addition: it lets the server name depend on the key share, so that a
+	// name copied from one ClientHello is useless with another key share.
+	ServerNameFromKeyShares func(keyShareData []byte) (string, error)
 
 	// GetConfigForClient, if not nil, is called after a ClientHello is
 	// received from a client. It may return a non-nil Config in order to
@@ -1027,6 +1045,7 @@ func (c *Config) Clone() *Config {
 		GetCertificate:                      c.GetCertificate,
 		GetClientCertificate:                c.GetClientCertificate,
 		GetConfigForClient:                  c.GetConfigForClient,
+		ServerNameFromKeyShares:             c.ServerNameFromKeyShares,
 		GetEncryptedClientHelloKeys:         c.GetEncryptedClientHelloKeys,
 		VerifyPeerCertificate:               c.VerifyPeerCertificate,
 		VerifyConnection:                    c.VerifyConnection,

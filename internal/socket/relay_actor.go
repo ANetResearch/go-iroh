@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	mrand "math/rand/v2"
+	"net"
 	"net/url"
 	"sync"
 	"sync/atomic"
@@ -174,6 +175,15 @@ type RelayActorConfig struct {
 	// MinProtocolVersion is the minimum relay protocol version required when
 	// connecting to relays. Zero defaults to [relayproto.ProtocolOldest].
 	MinProtocolVersion relayproto.ProtocolVersion
+	// Admit, if not nil, decides which endpoints may reach this one through
+	// a relay. A datagram whose relay source endpoint ID it refuses is
+	// dropped on arrival, before the QUIC stack or the route table sees it,
+	// so nothing is ever sent back to that source. It is called on the relay
+	// read path and must be fast and must not block.
+	Admit func(src key.EndpointID) bool
+	// DialContext, if not nil, opens the TCP connections to relays; see
+	// [relayclient.Options.DialContext].
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	// dialer overrides the relay dial function. nil uses [defaultRelayDialer].
 	dialer relayDialer
 }
@@ -686,6 +696,7 @@ func (r *activeRelay) dial() (relayClient, bool, error) {
 			AuthToken:          r.parent.authTokenFor(r.url),
 			Proxy:              r.parent.cfg.Proxy,
 			MinProtocolVersion: r.parent.cfg.MinProtocolVersion,
+			DialContext:        r.parent.cfg.DialContext,
 		})
 		done <- result{c: c, err: err}
 	}()
@@ -944,6 +955,13 @@ func (r *activeRelay) handleFrame(msg relayproto.RelayToClientMsg, st *connected
 func (r *activeRelay) handleFrameAt(msg relayproto.RelayToClientMsg, st *connectedState, now time.Time) {
 	switch msg.Type {
 	case relayproto.FrameRelayToClientDatagram, relayproto.FrameRelayToClientDatagramBat:
+		if admit := r.parent.cfg.Admit; admit != nil && !admit(msg.RemoteEndpointID) {
+			msg.Datagrams.Release()
+			if mm := r.parent.metrics.Load(); mm != nil {
+				mm.relayRecvRefused.Add(1)
+			}
+			return
+		}
 		r.noteRoute(msg.RemoteEndpointID)
 		select {
 		case r.parent.recvCh <- RelayRecvDatagram{

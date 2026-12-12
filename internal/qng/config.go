@@ -136,6 +136,8 @@ func populateConfig(config *Config) *Config {
 		EnableStreamResetPartialDelivery: config.EnableStreamResetPartialDelivery,
 		InitialMaxPathID:                 config.InitialMaxPathID,
 		MaxRemoteNATTraversalAddresses:   config.MaxRemoteNATTraversalAddresses,
+		HoldNATTraversal:                 config.HoldNATTraversal,
+		MigrationAckTimeout:              config.MigrationAckTimeout,
 		SendObservedAddressReports:       config.SendObservedAddressReports,
 		ReceiveObservedAddressReports:    config.ReceiveObservedAddressReports,
 		Allow0RTT:                        config.Allow0RTT,

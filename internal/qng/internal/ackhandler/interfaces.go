@@ -70,6 +70,10 @@ type SentPacketHandler interface {
 	// PTOCount is the number of consecutive PTOs on the application-data path
 	// since the last acknowledgment.
 	PTOCount() uint32
+	// OldestUnackedSendTime is the send time of the oldest ack-eliciting
+	// application-data packet on PathIDZero that is neither acknowledged nor
+	// declared lost, or zero if there is none.
+	OldestUnackedSendTime() monotime.Time
 
 	MigratedPath(now monotime.Time, initialMaxPacketSize protocol.ByteCount)
 

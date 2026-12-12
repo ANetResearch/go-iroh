@@ -162,6 +162,18 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 		if len(hello.keyShares) == 2 && !slices.Contains(hello.supportedCurves, hello.keyShares[1].group) {
 			hello.keyShares = hello.keyShares[:1]
 		}
+		// go-iroh: a server name derived from the key shares just generated.
+		if config.ServerNameFromKeyShares != nil {
+			data, err := marshalKeyShareData(hello.keyShares)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			name, err := config.ServerNameFromKeyShares(data)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			hello.serverName = hostnameInSNI(name)
+		}
 	}
 
 	if c.quic != nil {
