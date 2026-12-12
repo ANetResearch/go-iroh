@@ -27,15 +27,16 @@ var dialMethods = []string{"Dial", "DialAddr", "DialAddrEarly", "DialContext"}
 // reason each may reach the network. Calls to the same method in one file
 // share an entry.
 var sites = map[string]string{
-	"internal/relayclient/client.go:Dial":        "relay WebSocket; the endpoint comes from the caller's relay map",
-	"internal/relayclient/client.go:DialContext": "HTTP client beneath the WebSocket dial above",
-	"internal/relayclient/proxy.go:DialContext":  "configured proxy for a caller-selected relay",
-	"internal/netreport/qad.go:Dial":             "QUIC address discovery against a relay",
-	"iroh/endpoint.go:Dial":                      "QUIC address discovery from the endpoint",
-	"internal/qng/client.go:Dial":                "transport primitive beneath the callers above",
-	"internal/portmapper/natpmp.go:DialContext":  "local gateway, not relay infrastructure",
-	"relay/nearest.go:DialContext":               "latency probe; callers supply the endpoint set",
-	"internal/itls/tls/tls.go:DialContext":       "vendored crypto/tls; generic primitive",
+	"internal/relayclient/client.go:Dial":         "relay WebSocket; the endpoint comes from the caller's relay map",
+	"internal/relayclient/client.go:DialContext":  "HTTP client beneath the WebSocket dial above",
+	"internal/relayclient/proxy.go:DialContext":   "configured proxy for a caller-selected relay",
+	"internal/netreport/qad.go:Dial":              "QUIC address discovery against a relay",
+	"iroh/endpoint.go:Dial":                       "QUIC address discovery from the endpoint",
+	"internal/qng/client.go:Dial":                 "transport primitive beneath the callers above",
+	"internal/portmapper/natpmp.go:DialContext":   "local gateway, not relay infrastructure",
+	"relay/nearest.go:DialContext":                "latency probe; callers supply the endpoint set",
+	"internal/itls/tls/tls.go:DialContext":        "vendored crypto/tls; generic primitive",
+	"relayserver/internal/relayload/main.go:Dial": "load-test tool; QAD to its own child process on 127.0.0.1 only",
 }
 
 func TestDialSitesAreListed(t *testing.T) {

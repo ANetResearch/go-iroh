@@ -377,6 +377,7 @@ func TestDroppedDatagramsAreCounted(t *testing.T) {
 		id:   sk2.Public().EndpointID(),
 		send: make(chan *[]byte), // unbuffered and never drained: enqueue always fails
 	}
+	srv.register(src) // traffic controls apply to registered sessions
 	srv.register(dst)
 
 	srv.handleClientMsg(src, relayproto.ClientToRelayMsg{
@@ -702,6 +703,10 @@ func TestOversizedPacketDroppedWithoutDisconnectingReceiver(t *testing.T) {
 	// Payload of MaxPacketSize bytes exceeds MaxPacketSize once the 32-byte
 	// sender EndpointID and ECN byte are added.
 	src := &session{id: idA}
+	srv.register(src) // traffic controls apply to registered sessions
+	// B has answered A, so that the unsolicited-traffic limit, which counts
+	// this payload as 44 datagrams, does not drop the frame first.
+	srv.lookup(idB).state.noteAnswered(idA)
 	srv.handleClientMsg(src, relayproto.ClientToRelayMsg{
 		Type:          relayproto.FrameClientToRelayDatagram,
 		DstEndpointID: idB,
