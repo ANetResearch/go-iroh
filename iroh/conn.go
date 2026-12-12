@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	quic "github.com/tmc/go-iroh/internal/qng"
@@ -162,9 +163,11 @@ type Conn struct {
 
 	pathState *socket.RemoteStateActor
 	pathConn  *connAdapter
-	// retireAfter is the endpoint's WithRetireRelayPathAfter duration, set
-	// once the AfterHandshake hooks accepted the connection.
-	retireAfter time.Duration
+	// retireAfter is the endpoint's WithRetireRelayPathAfter duration in
+	// nanoseconds, stored once the AfterHandshake hooks accepted the
+	// connection. On the 0-RTT paths the hooks run on another goroutine while
+	// the application already holds the Conn, hence the atomic.
+	retireAfter atomic.Int64
 }
 
 // resolveIdentity populates remoteID and alpn from the completed handshake the

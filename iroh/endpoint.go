@@ -2189,7 +2189,7 @@ func (e *Endpoint) afterHandshake(ctx context.Context, conn *Conn) error {
 	// Every hook accepted the peer: it may now learn this endpoint's
 	// candidate addresses and receive NAT traversal probes.
 	conn.releaseNATTraversal()
-	conn.retireAfter = e.retireRelayAfter
+	conn.retireAfter.Store(int64(e.retireRelayAfter))
 	e.watchRelayRetirement(conn)
 	return nil
 }

@@ -235,3 +235,34 @@ func waitUntil(t *testing.T, d time.Duration, what string, cond func() bool) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// TestRelayPathRetired0RTT reads RelayPathRetired on a 0-RTT connection
+// while the AfterHandshake hooks, which store the retirement duration, still
+// run on their own goroutine. Under -race it fails if that store is not
+// synchronised.
+func TestRelayPathRetired0RTT(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	retire := WithRetireRelayPathAfter(time.Second)
+	p := newProxiedPair(t, ctx, []Option{retire}, []Option{retire})
+	p.echo(ctx, t).CloseWithError(0, "") // obtain a session ticket
+	c, err := p.client.ConnectEarly(ctx, p.addr(), p.alpn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, ok := c.Into0RTT()
+	if !ok {
+		t.Skip("no 0-RTT window: the session was not resumed")
+	}
+	defer conn.CloseWithError(0, "")
+	deadline := time.After(2 * time.Second)
+	for done := false; !done; {
+		conn.RelayPathRetired()
+		select {
+		case <-deadline:
+			done = true
+		case <-time.After(time.Millisecond):
+		}
+	}
+	echoOnStream(ctx, t, conn)
+}

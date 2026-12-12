@@ -49,11 +49,15 @@ func WithRetireRelayPathAfter(d time.Duration) Option {
 // duration given to [WithRetireRelayPathAfter]. It is false without that
 // option.
 func (c *Conn) RelayPathRetired() bool {
-	if c == nil || c.qc == nil || c.retireAfter <= 0 {
+	if c == nil || c.qc == nil {
+		return false
+	}
+	d := time.Duration(c.retireAfter.Load())
+	if d <= 0 {
 		return false
 	}
 	st := c.qc.RouteState()
-	return st.Route.IsValid() && time.Since(st.Since) >= c.retireAfter
+	return st.Route.IsValid() && time.Since(st.Since) >= d
 }
 
 // DirectRoute returns the validated direct route the connection currently
@@ -71,7 +75,7 @@ func (c *Conn) DirectRoute() (netip.AddrPort, bool) {
 // watchRelayRetirement counts the connection's relay path retirements and
 // reopenings until it closes.
 func (e *Endpoint) watchRelayRetirement(conn *Conn) {
-	d := conn.retireAfter
+	d := time.Duration(conn.retireAfter.Load())
 	if d <= 0 {
 		return
 	}
