@@ -285,38 +285,75 @@ func TestAcceptsNoStreams(t *testing.T) {
 	}
 }
 
+// TestMaxConnsPerHost covers both ways a host's excess connection ends:
+// refused at its Initial when its address is validated (after a Retry), and
+// closed with BusyCode after the handshake when it is not, because only a
+// completed handshake proves an unvalidated address.
 func TestMaxConnsPerHost(t *testing.T) {
 	cert, pool := testCert(t)
-	s := startServer(t, "udp4", "127.0.0.1", Config{GetCertificate: staticCert(cert), MaxConnsPerHost: 2})
-	var open []*qadClient
-	for range 2 {
-		c, err := dial(t, s, "udp4", "127.0.0.1", pool, ALPN)
-		if err != nil {
-			t.Fatal(err)
-		}
-		open = append(open, c)
+	for _, tc := range []struct {
+		name       string
+		retryAbove int
+	}{
+		{"validated", -1},
+		{"unvalidated", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := startServer(t, "udp4", "127.0.0.1", Config{GetCertificate: staticCert(cert), MaxConnsPerHost: 2, RetryAbove: tc.retryAbove})
+			var open []*qadClient
+			for range 2 {
+				c, err := dial(t, s, "udp4", "127.0.0.1", pool, ALPN)
+				if err != nil {
+					t.Fatal(err)
+				}
+				observed(t, c)
+				open = append(open, c)
+			}
+			c, err := dial(t, s, "udp4", "127.0.0.1", pool, ALPN)
+			if tc.retryAbove < 0 {
+				var te *quic.TransportError
+				if err == nil || !errors.As(err, &te) || te.ErrorCode != quic.ConnectionRefused {
+					if err == nil {
+						c.close()
+					}
+					t.Fatalf("third dial error = %v, want CONNECTION_REFUSED", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("third dial: %v (want a completed handshake, then a close)", err)
+				}
+				select {
+				case <-c.conn.Context().Done():
+				case <-time.After(5 * time.Second):
+					t.Fatal("third connection from one host stayed open")
+				}
+				var ae *quic.ApplicationError
+				if err := context.Cause(c.conn.Context()); !errors.As(err, &ae) || ae.ErrorCode != BusyCode {
+					t.Fatalf("close cause = %v, want application close %d", err, BusyCode)
+				}
+				c.close()
+			}
+			if got := s.Snapshot()["initials_refused"]; got == 0 {
+				t.Fatal("initials_refused = 0, want at least 1")
+			}
+			open[0].close()
+			waitFor(t, "slot release", func() bool { return s.Conns() == 1 })
+			c, err = dial(t, s, "udp4", "127.0.0.1", pool, ALPN)
+			if err != nil {
+				t.Fatalf("dial after a slot was freed: %v", err)
+			}
+			observed(t, c)
+			c.close()
+			open[1].close()
+			waitFor(t, "all slots released", func() bool { return s.Conns() == 0 })
+			s.mu.Lock()
+			left := len(s.perHost)
+			s.mu.Unlock()
+			if left != 0 {
+				t.Fatalf("per-host table holds %d hosts after every connection ended", left)
+			}
+		})
 	}
-	c, err := dial(t, s, "udp4", "127.0.0.1", pool, ALPN)
-	if err == nil {
-		c.close()
-		t.Fatal("third connection from one host accepted")
-	}
-	var te *quic.TransportError
-	if !errors.As(err, &te) || te.ErrorCode != quic.ConnectionRefused {
-		t.Fatalf("third dial error = %v, want CONNECTION_REFUSED", err)
-	}
-	if got := s.Snapshot()["initials_refused"]; got == 0 {
-		t.Fatal("initials_refused = 0, want at least 1")
-	}
-	open[0].close()
-	waitFor(t, "slot release", func() bool { return s.Conns() == 1 })
-	c, err = dial(t, s, "udp4", "127.0.0.1", pool, ALPN)
-	if err != nil {
-		t.Fatalf("dial after a slot was freed: %v", err)
-	}
-	c.close()
-	open[1].close()
-	waitFor(t, "all slots released", func() bool { return s.Conns() == 0 })
 }
 
 func TestMaxConns(t *testing.T) {

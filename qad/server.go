@@ -52,6 +52,11 @@ const (
 	CloseCode = 1
 	// CloseReason is the reason phrase sent with [CloseCode].
 	CloseReason = "finished"
+	// BusyCode and BusyReason close a connection whose handshake completed
+	// while its host already held MaxConnsPerHost connections. They are
+	// specific to this server; iroh clients treat any close alike.
+	BusyCode   = 2
+	BusyReason = "busy"
 )
 
 // Defaults of [Config]. An open QAD connection costs the server about 100 KiB
@@ -258,7 +263,9 @@ func (s *Server) Conns() int {
 //     one OBSERVED_ADDRESS report per distinct address it uses, provided it
 //     negotiated address discovery, as go-iroh and iroh clients do.
 //   - initials_refused: Initial packets refused because of MaxConns or
-//     MaxConnsPerHost. A client's first flight can span two Initial packets.
+//     MaxConnsPerHost (a client's first flight can span two Initial packets),
+//     plus connections closed with [BusyCode] after their handshake because
+//     their host was over MaxConnsPerHost.
 //   - retries_sent: Initial packets answered with a Retry.
 //   - handshakes_failed: handshakes that failed or timed out.
 //   - lifetime_closed: connections closed because of MaxLifetime.
@@ -351,6 +358,10 @@ type tracker struct {
 	hasHost     bool
 	handshaking atomic.Bool
 	release     sync.Once
+	// hostCounted reports whether the connection counts toward its host's
+	// MaxConnsPerHost; ended, that end has run. Both guarded by s.mu.
+	hostCounted bool
+	ended       bool
 }
 
 // handshakeDone records that the connection's handshake completed.
@@ -371,7 +382,8 @@ func (t *tracker) end() {
 		s := t.s
 		s.mu.Lock()
 		s.conns--
-		if t.hasHost {
+		t.ended = true
+		if t.hostCounted {
 			if n := s.perHost[t.host] - 1; n > 0 {
 				s.perHost[t.host] = n
 			} else {
@@ -383,11 +395,15 @@ func (t *tracker) end() {
 }
 
 // connContext admits or refuses a new connection attempt and starts tracking
-// it. The client address may still be spoofed here unless it came back
-// through a Retry; spoofed attempts hold a slot only until the handshake
-// timeout, and verifySourceAddress makes them pass a Retry under load.
+// it. Unless the attempt came back through a Retry, its client address may be
+// spoofed, so it counts only toward MaxConns and the handshakes in progress
+// (from RetryAbove on, verifySourceAddress makes attempts pass a Retry); it
+// counts toward its host's MaxConnsPerHost once the handshake has completed,
+// which proves the address (admitHost). Otherwise a party spoofing a victim's
+// address could use up the victim's per-host slots.
 func (s *Server) connContext(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
 	host, hasHost := hostKey(info.RemoteAddr)
+	countHost := hasHost && info.AddrVerified && s.cfg.MaxConnsPerHost > 0
 	s.mu.Lock()
 	switch {
 	case s.closed:
@@ -397,23 +413,42 @@ func (s *Server) connContext(ctx context.Context, info *quic.ClientInfo) (contex
 		s.mu.Unlock()
 		s.m.refused.Add(1)
 		return nil, errTooManyConns
-	case hasHost && s.cfg.MaxConnsPerHost > 0 && s.perHost[host] >= s.cfg.MaxConnsPerHost:
+	case countHost && s.perHost[host] >= s.cfg.MaxConnsPerHost:
 		s.mu.Unlock()
 		s.m.refused.Add(1)
 		return nil, errTooManyHost
 	}
 	s.conns++
-	if hasHost {
+	if countHost {
 		s.perHost[host]++
 	}
 	s.mu.Unlock()
 
-	t := &tracker{s: s, host: host, hasHost: hasHost}
+	t := &tracker{s: s, host: host, hasHost: hasHost, hostCounted: countHost}
 	t.handshaking.Store(true)
 	s.handshakes.Add(1)
 	ctx = context.WithValue(ctx, trackerKey{}, t)
 	context.AfterFunc(ctx, t.end)
 	return ctx, nil
+}
+
+// admitHost counts a connection whose handshake has completed toward its
+// host's MaxConnsPerHost and reports whether the host is within it.
+func (s *Server) admitHost(t *tracker) bool {
+	if !t.hasHost || s.cfg.MaxConnsPerHost <= 0 {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t.hostCounted || t.ended {
+		return true
+	}
+	if s.perHost[t.host] >= s.cfg.MaxConnsPerHost {
+		return false
+	}
+	s.perHost[t.host]++
+	t.hostCounted = true
+	return true
 }
 
 func (s *Server) acceptLoop() {
@@ -423,10 +458,16 @@ func (s *Server) acceptLoop() {
 		if err != nil {
 			return
 		}
-		s.m.accepted.Add(1)
-		if t, ok := c.Context().Value(trackerKey{}).(*tracker); ok {
+		t, ok := c.Context().Value(trackerKey{}).(*tracker)
+		if ok {
 			t.handshakeDone()
+			if !s.admitHost(t) {
+				s.m.refused.Add(1)
+				go c.CloseWithError(BusyCode, BusyReason)
+				continue
+			}
 		}
+		s.m.accepted.Add(1)
 		s.track(c)
 	}
 }
