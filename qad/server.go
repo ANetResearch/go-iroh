@@ -54,9 +54,12 @@ const (
 	CloseReason = "finished"
 )
 
-// Defaults of [Config].
+// Defaults of [Config]. An open QAD connection costs the server about 100 KiB
+// of resident memory (measured with relayserver/internal/relayload: 1,000
+// connections held open added 98 MiB), so DefaultMaxConns bounds the memory
+// clients can hold at about 400 MiB.
 const (
-	DefaultMaxConns         = 10000
+	DefaultMaxConns         = 4096
 	DefaultMaxConnsPerHost  = 64
 	DefaultMaxLifetime      = time.Minute
 	DefaultIdleTimeout      = 30 * time.Second
