@@ -26,18 +26,21 @@ type Metrics struct {
 
 // SocketMetrics is a snapshot of endpoint magic-socket datagram counters.
 type SocketMetrics struct {
-	UpdateDirectAddrs           uint64
-	SendIPv4                    uint64
-	SendIPv6                    uint64
-	SendRelay                   uint64
-	SendCustom                  uint64
-	SendEndpointID              uint64
-	SendBlackholed              uint64
-	RecvDataIPv4                uint64
-	RecvDataIPv6                uint64
-	RecvDataRelay               uint64
-	RecvDataCustom              uint64
-	RecvDatagrams               uint64
+	UpdateDirectAddrs uint64
+	SendIPv4          uint64
+	SendIPv6          uint64
+	SendRelay         uint64
+	SendCustom        uint64
+	SendEndpointID    uint64
+	SendBlackholed    uint64
+	RecvDataIPv4      uint64
+	RecvDataIPv6      uint64
+	RecvDataRelay     uint64
+	RecvDataCustom    uint64
+	RecvDatagrams     uint64
+	// RecvRelayRefused counts relay frames dropped on arrival because their
+	// source failed [WithRelayAdmission].
+	RecvRelayRefused            uint64
 	RelayHomeChange             uint64
 	HolepunchAttempts           uint64
 	PathsDirect                 uint64
@@ -92,6 +95,7 @@ func (m Metrics) Snapshot() metrics.Snapshot {
 		"socket_recv_data_relay":                      m.Socket.RecvDataRelay,
 		"socket_recv_data_custom":                     m.Socket.RecvDataCustom,
 		"socket_recv_datagrams":                       m.Socket.RecvDatagrams,
+		"socket_recv_relay_refused":                   m.Socket.RecvRelayRefused,
 		"socket_relay_home_change":                    m.Socket.RelayHomeChange,
 		"socket_holepunch_attempts":                   m.Socket.HolepunchAttempts,
 		"socket_paths_direct":                         m.Socket.PathsDirect,
@@ -183,6 +187,7 @@ func socketMetricsFromInternal(s socket.MetricsSnapshot) SocketMetrics {
 		RecvDataRelay:               s.RelayRecv,
 		RecvDataCustom:              s.CustomRecv,
 		RecvDatagrams:               s.RecvDatagrams,
+		RecvRelayRefused:            s.RelayRecvRefused,
 		RelayHomeChange:             s.RelayHomeChange,
 		HolepunchAttempts:           s.HolepunchAttempts,
 		PathsDirect:                 s.PathsDirect,

@@ -59,6 +59,9 @@ type Endpoint struct {
 	// candidateFilter, when set, decides which local addresses Addr reports
 	// and NAT traversal advertises (WithCandidateFilter).
 	candidateFilter func(netip.AddrPort) bool
+	// outbound counts dials and dialed connections per remote; such remotes
+	// pass the relay admission (WithRelayAdmission).
+	outbound outboundSet
 	// knockClock and knockName are test hooks for the SNI knock: the clock
 	// both sides use, and a client name in place of the computed knock.
 	knockClock func() time.Time
@@ -157,6 +160,7 @@ type config struct {
 	noResumption     bool
 	sniKnock         bool
 	candidateFilter  func(netip.AddrPort) bool
+	relayAdmission   func(key.EndpointID) bool
 }
 
 // Option configures an [Endpoint] at [Bind] time.
@@ -758,14 +762,20 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 	sock := socket.NewSocket()
 
 	var relayActor *socket.RelayActor
+	var admitter *relayAdmitter
 	relayMap := c.relayMode.Map()
 	if !relayMap.IsEmpty() {
-		relayActor = socket.NewRelayActor(socket.RelayActorConfig{
+		rcfg := socket.RelayActorConfig{
 			SecretKey:          c.secretKey,
 			Map:                relayMap,
 			Proxy:              c.proxy,
 			MinProtocolVersion: c.minRelayProtocolVersion,
-		})
+		}
+		if c.relayAdmission != nil {
+			admitter = &relayAdmitter{admit: c.relayAdmission}
+			rcfg.Admit = admitter.allow
+		}
+		relayActor = socket.NewRelayActor(rcfg)
 	}
 
 	custom := customTransportAdapters(c.custom)
@@ -880,6 +890,9 @@ func Bind(ctx context.Context, opts ...Option) (*Endpoint, error) {
 	}
 	if c.natPMP {
 		go ep.runNATPMP(serveCtx, c.natPMPGateway, c.natPMPPort)
+	}
+	if admitter != nil {
+		admitter.ep.Store(ep)
 	}
 	return ep, nil
 }
@@ -1675,7 +1688,24 @@ func (e *Endpoint) connectEarly(ctx context.Context, addr netaddr.EndpointAddr, 
 	if err := e.beforeConnect(ctx, addr, alpn); err != nil {
 		return nil, err
 	}
+	// The dialed endpoint passes the relay admission while the dial and the
+	// connection it yields last.
+	endOutbound := e.outbound.add(addr.ID)
+	connecting, err := e.connectEarlyTracked(ctx, addr, alpn)
+	if err != nil {
+		endOutbound()
+		return nil, err
+	}
+	go func() {
+		<-connecting.qc.Context().Done()
+		endOutbound()
+	}()
+	return connecting, nil
+}
 
+// connectEarlyTracked is connectEarly after the BeforeConnect hooks, while the
+// dial is counted in e.outbound.
+func (e *Endpoint) connectEarlyTracked(ctx context.Context, addr netaddr.EndpointAddr, alpn string) (*Connecting, error) {
 	dials := e.dialTargets(addr)
 	if len(dials) == 0 {
 		// Nothing to dial: this is the bare-ID case WithAddressLookup exists
