@@ -3,6 +3,7 @@ package iroh
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/base64"
@@ -26,25 +27,43 @@ func knock1KeyShare() []byte {
 	return b
 }
 
-// TestKnockVector pins KNOCK-1: responder key with label
-// anet-golden/v017/KNOCK-1/responder (seed SHA-256(label)), ts 1767225600000
-// (hour 490896), and knock1KeyShare. The expected value was computed with an
-// independent Python implementation (hmac, hashlib, base64.b32hexencode).
+// TestKnockVector pins vector KNOCK-1 of Appendix A of the ANet
+// connectivity v2 specification: the PEERCRED endpoint key as responder,
+// hour 490896 (unix 1767225600) and knock1KeyShare. Every intermediate
+// value is the one published there.
 func TestKnockVector(t *testing.T) {
-	seed := sha256.Sum256([]byte("anet-golden/v017/KNOCK-1/responder"))
-	responder := key.NewSecretKey(seed).Public().EndpointID()
-	if got, want := responder.String(), "818378aeca551e0d58dd575c55ec686202b29cbeaad20dbc76d432a3faeee882"; got != want {
-		t.Fatalf("responder = %s, want %s", got, want)
+	idBytes, _ := hex.DecodeString("44dd4ea0fe88f707122d8cd57eb8e9b4a349c08b15af42b7a1334e502efad504")
+	responder, err := key.EndpointIDFromSlice(idBytes)
+	if err != nil {
+		t.Fatal(err)
 	}
 	hour := knockHour(time.UnixMilli(1767225600000))
 	if hour != 490896 {
 		t.Fatalf("hour = %d", hour)
 	}
 	ks := knock1KeyShare()
-	if h := sha256.Sum256(ks); hex.EncodeToString(h[:]) != "808bfabe26f7e357847a05e37de4dd2d9e62ee38ee5dd448eabf3b726ee4527d" {
-		t.Fatalf("key share hash = %x", h)
+	if len(ks) != 1222 {
+		t.Fatalf("key share is %d bytes", len(ks))
 	}
-	if got, want := KnockServerName(responder, hour, ks), "thadvqb1ubd36c0fds7kcbnmr0.anet.invalid"; got != want {
+	ksHash := sha256.Sum256(ks)
+	if got := hex.EncodeToString(ksHash[:]); got != "808bfabe26f7e357847a05e37de4dd2d9e62ee38ee5dd448eabf3b726ee4527d" {
+		t.Fatalf("key share hash = %s", got)
+	}
+	msg := append([]byte(knockLabel+"\x00490896\x00"), ksHash[:]...)
+	if got := hex.EncodeToString(msg); got != "616e65742f3120736e690034393038393600808bfabe26f7e357847a05e37de4dd2d9e62ee38ee5dd448eabf3b726ee4527d" {
+		t.Fatalf("HMAC message = %s", got)
+	}
+	id := responder.Bytes()
+	mac := hmac.New(sha256.New, id[:])
+	mac.Write(msg)
+	sum := mac.Sum(nil)
+	if got := hex.EncodeToString(sum); got != "5d0b39be03c442a1d945337582ef2cb1eace4a466621032a303fa9d74ee4b07d" {
+		t.Fatalf("HMAC = %s", got)
+	}
+	if got := base32DNSSEC.EncodeToString(sum); got != "bk5jjfg3oh1a3ma56dqo5rpcm7lcsii6cogg6ahg7uktejn4m1ug" {
+		t.Fatalf("base32hex = %s", got)
+	}
+	if got, want := KnockServerName(responder, hour, ks), "bk5jjfg3oh1a3ma56dqo5rpcm7.anet.invalid"; got != want {
 		t.Fatalf("knock = %s, want %s", got, want)
 	}
 }
