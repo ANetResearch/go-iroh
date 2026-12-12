@@ -65,10 +65,9 @@ type qntLocalState struct {
 	// non-empty; created lazily under mu.
 	remoteReady     chan struct{}
 	remoteReadyDone bool
-	// held is set while the application has not released NAT traversal
-	// (Config.HoldNATTraversal); released records that it has.
-	// heldReachOut keeps REACH_OUT frames received while held.
-	held         bool
+	// released records that the application released NAT traversal held
+	// by Config.HoldNATTraversal; heldReachOut keeps REACH_OUT frames
+	// received before that.
 	released     bool
 	heldReachOut []*wire.ReachOutFrame
 }
