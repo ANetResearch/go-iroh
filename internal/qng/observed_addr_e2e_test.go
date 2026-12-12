@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tmc/go-iroh/internal/qng/internal/protocol"
 	"github.com/tmc/go-iroh/internal/qng/internal/wire"
 )
 
@@ -245,11 +246,11 @@ func TestObservedAddrQueueReportFromUDPSource(t *testing.T) {
 		AddressDiscoveryRole: wire.AddressDiscoveryReceiveOnly,
 	})
 
-	c.maybeQueueObservedAddr(&net.UDPAddr{
+	c.maybeQueueObservedAddr(protocol.PathIDZero, &net.UDPAddr{
 		IP:   net.ParseIP("::ffff:192.0.2.10"),
 		Port: 1234,
 	})
-	c.maybeQueueObservedAddr(&net.TCPAddr{
+	c.maybeQueueObservedAddr(protocol.PathIDZero, &net.TCPAddr{
 		IP:   net.ParseIP("192.0.2.11"),
 		Port: 1235,
 	})

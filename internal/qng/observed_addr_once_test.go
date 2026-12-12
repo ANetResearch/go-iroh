@@ -6,13 +6,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tmc/go-iroh/internal/qng/internal/protocol"
 	"github.com/tmc/go-iroh/internal/qng/internal/wire"
 )
 
-// TestObservedAddrReportedOncePerAddress checks that a reporting endpoint
-// queues one OBSERVED_ADDRESS frame per distinct peer source address, not one
-// per received packet, and reports again when the address changes.
-func TestObservedAddrReportedOncePerAddress(t *testing.T) {
+// newReportingConn returns a Conn that may send OBSERVED_ADDRESS reports.
+func newReportingConn() *Conn {
 	c := &Conn{
 		config: &Config{SendObservedAddressReports: true},
 		framer: newFramer(nil),
@@ -20,52 +19,97 @@ func TestObservedAddrReportedOncePerAddress(t *testing.T) {
 	c.peerParams.Store(&wire.TransportParameters{
 		AddressDiscoveryRole: wire.AddressDiscoveryReceiveOnly,
 	})
-	first := &net.UDPAddr{IP: net.ParseIP("192.0.2.10"), Port: 1234}
-	mapped := &net.UDPAddr{IP: net.ParseIP("::ffff:192.0.2.10"), Port: 1234}
-	rebound := &net.UDPAddr{IP: net.ParseIP("192.0.2.10"), Port: 4321}
-	for range 5 {
-		c.maybeQueueObservedAddr(first)
-		c.maybeQueueObservedAddr(mapped) // the same address, IPv4-mapped
-	}
-	c.maybeQueueObservedAddr(rebound)
-	c.maybeQueueObservedAddr(rebound)
+	return c
+}
 
+// queuedReports returns the OBSERVED_ADDRESS frames c has queued, in order.
+func queuedReports(t *testing.T, c *Conn) []*wire.ObservedAddrFrame {
+	t.Helper()
 	c.framer.controlFrameMutex.Lock()
-	frames := append([]wire.Frame(nil), c.framer.controlFrames...)
-	c.framer.controlFrameMutex.Unlock()
-	if len(frames) != 2 {
-		t.Fatalf("queued frames = %d, want 2 (one per distinct address)", len(frames))
-	}
-	want := []netip.AddrPort{
-		netip.MustParseAddrPort("192.0.2.10:1234"),
-		netip.MustParseAddrPort("192.0.2.10:4321"),
-	}
-	for i, f := range frames {
+	defer c.framer.controlFrameMutex.Unlock()
+	out := make([]*wire.ObservedAddrFrame, 0, len(c.framer.controlFrames))
+	for i, f := range c.framer.controlFrames {
 		of, ok := f.(*wire.ObservedAddrFrame)
 		if !ok {
 			t.Fatalf("frame %d = %T, want *wire.ObservedAddrFrame", i, f)
 		}
-		if got := netip.AddrPortFrom(of.Addr, of.Port); got != want[i] || of.SeqNo != uint64(i) {
-			t.Fatalf("frame %d = seq %d %v, want seq %d %v", i, of.SeqNo, got, i, want[i])
+		out = append(out, of)
+	}
+	return out
+}
+
+// checkReports fails unless frames name want in order, with sequence numbers
+// 0, 1, 2, ...
+func checkReports(t *testing.T, frames []*wire.ObservedAddrFrame, want ...string) {
+	t.Helper()
+	if len(frames) != len(want) {
+		t.Fatalf("queued reports = %d, want %d", len(frames), len(want))
+	}
+	for i, of := range frames {
+		w := netip.MustParseAddrPort(want[i])
+		if got := netip.AddrPortFrom(of.Addr, of.Port); got != w || of.SeqNo != uint64(i) {
+			t.Fatalf("report %d = seq %d %v, want seq %d %v", i, of.SeqNo, got, i, w)
 		}
 	}
 }
 
-// TestObservedAddrSetIsBounded checks that a peer that keeps changing its
-// source address cannot grow the reported-address set without bound.
+func observedUDP(s string) *net.UDPAddr {
+	return net.UDPAddrFromAddrPort(netip.MustParseAddrPort(s))
+}
+
+// TestObservedAddrReportedOncePerAddress checks that a reporting endpoint
+// queues one OBSERVED_ADDRESS frame per change of the peer's source address,
+// not one per received packet.
+func TestObservedAddrReportedOncePerAddress(t *testing.T) {
+	c := newReportingConn()
+	first := observedUDP("192.0.2.10:1234")
+	mapped := observedUDP("[::ffff:192.0.2.10]:1234") // the same address, IPv4-mapped
+	rebound := observedUDP("192.0.2.10:4321")
+	for range 5 {
+		c.maybeQueueObservedAddr(protocol.PathIDZero, first)
+		c.maybeQueueObservedAddr(protocol.PathIDZero, mapped)
+	}
+	c.maybeQueueObservedAddr(protocol.PathIDZero, rebound)
+	c.maybeQueueObservedAddr(protocol.PathIDZero, rebound)
+	checkReports(t, queuedReports(t, c), "192.0.2.10:1234", "192.0.2.10:4321")
+}
+
+// TestObservedAddrReportedAgainAfterFlipBack checks that an address that
+// returns after a change (A, B, A) is reported again, so that the peer's
+// highest-sequence report names its current address and not the stale B.
+func TestObservedAddrReportedAgainAfterFlipBack(t *testing.T) {
+	c := newReportingConn()
+	a, b := observedUDP("192.0.2.10:1234"), observedUDP("192.0.2.10:4321")
+	for _, addr := range []*net.UDPAddr{a, a, b, b, a, a} {
+		c.maybeQueueObservedAddr(protocol.PathIDZero, addr)
+	}
+	frames := queuedReports(t, c)
+	checkReports(t, frames, "192.0.2.10:1234", "192.0.2.10:4321", "192.0.2.10:1234")
+}
+
+// TestObservedAddrPathsDoNotAlternate checks that two multipath paths with
+// different source addresses are each reported once, however their packets
+// interleave, so that they cannot start the report and acknowledgement loop
+// between themselves.
+func TestObservedAddrPathsDoNotAlternate(t *testing.T) {
+	c := newReportingConn()
+	a, b := observedUDP("192.0.2.10:1234"), observedUDP("198.51.100.7:5555")
+	for range 10 {
+		c.maybeQueueObservedAddr(protocol.PathIDZero, a)
+		c.maybeQueueObservedAddr(protocol.PathID(1), b)
+	}
+	checkReports(t, queuedReports(t, c), "192.0.2.10:1234", "198.51.100.7:5555")
+}
+
+// TestObservedAddrSetIsBounded checks that a connection that keeps opening
+// paths cannot grow the per-path map without bound.
 func TestObservedAddrSetIsBounded(t *testing.T) {
-	c := &Conn{
-		config: &Config{SendObservedAddressReports: true},
-		framer: newFramer(nil),
-	}
-	c.peerParams.Store(&wire.TransportParameters{
-		AddressDiscoveryRole: wire.AddressDiscoveryReceiveOnly,
-	})
+	c := newReportingConn()
 	for i := range 3 * maxObservedAddrsReported {
-		c.maybeQueueObservedAddr(&net.UDPAddr{IP: net.ParseIP("192.0.2.10"), Port: 1000 + i})
-	}
-	if n := len(c.observedAddrsReported); n > maxObservedAddrsReported {
-		t.Fatalf("reported-address set = %d entries, want at most %d", n, maxObservedAddrsReported)
+		c.maybeQueueObservedAddr(protocol.PathID(i), observedUDP("192.0.2.10:1000"))
+		if n := len(c.observedAddrsReported); n > maxObservedAddrsReported {
+			t.Fatalf("reported-address map = %d entries, want at most %d", n, maxObservedAddrsReported)
+		}
 	}
 }
 
