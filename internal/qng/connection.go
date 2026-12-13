@@ -1636,6 +1636,11 @@ func (c *Conn) handleShortHeaderPacket(
 		c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, p.rcvTime)
 		c.sendQueue.SendProbe(buf, p.remoteAddr, p.info)
 	} else if pathChallenge != nil && c.perspective == protocol.PerspectiveClient {
+		// A challenge from an address that is no candidate: during a QNT round,
+		// the probe of a peer behind a symmetric NAT (qntNotePeerReflexive).
+		if c.qntNegotiated() && c.qntNotePeerReflexive(packetSourceAddrPort(p.remoteAddr)) {
+			c.scheduleSending()
+		}
 		if err := c.handlePathChallengeFrame(pathChallenge, path, p.rcvTime); err != nil {
 			return true, err
 		}
