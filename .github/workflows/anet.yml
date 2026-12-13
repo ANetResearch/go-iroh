@@ -30,7 +30,9 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.26.6'
+          # Go 1.26.12 carries the standard-library fixes govulncheck requires
+          # (net/http, crypto/tls, crypto/x509, mime/multipart, net/textproto).
+          go-version: '1.26.12'
           cache-dependency-path: go.sum
       - name: Configure UDP buffers
         run: |
@@ -60,7 +62,17 @@ jobs:
           go install honnef.co/go/tools/cmd/staticcheck@v0.7.0
           go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
           go vet ./...
-          staticcheck ./...
+          # Findings in upstream v0.6.1 files that ANet does not change are left as
+          # they are (ANET.md); every other finding fails the job.
+          upstream='internal/fuzztape/stats/stats_test.go
+          internal/gossipproto/fuzztape_mesh_test.go'
+          staticcheck ./... > staticcheck.txt || true
+          findings=$(grep -v '^[[:space:]]' staticcheck.txt |
+            grep -vF "$(printf '%s:\n' $upstream)" || true)
+          test -z "$findings" || {
+            printf 'staticcheck findings:\n%s\n' "$findings" >&2
+            exit 1
+          }
           govulncheck ./...
       - name: Build without cgo
         env:

@@ -70,6 +70,12 @@ Upstream v0.6.1 files that are not gofmt-clean and stay untouched by formatting:
 - `internal/qng/qnt_packer_test.go`
 - `iroh/endpoint.go`
 
+Upstream v0.6.1 files with staticcheck findings, left as they are (upstream CI reports them
+as well); `anet.yml` fails on every other finding:
+
+- `internal/fuzztape/stats/stats_test.go`
+- `internal/gossipproto/fuzztape_mesh_test.go`
+
 ## Patches
 
 The `anet` branch carries the merges of work packages G2 (`wp/relay`, merge `4af8777`) and

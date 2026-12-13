@@ -19,7 +19,6 @@ type udpProxy struct {
 	client    netip.AddrPort
 	captured  []capturedDatagram
 	lossRate  float64
-	dropFn    func(fromClient bool, b []byte) bool
 	blackhole bool
 	rng       *rand.Rand
 }
@@ -64,8 +63,7 @@ func (p *udpProxy) run() {
 		if !fromClient {
 			dst = p.client
 		}
-		drop := p.blackhole || (p.lossRate > 0 && p.rng.Float64() < p.lossRate) ||
-			(p.dropFn != nil && p.dropFn(fromClient, data))
+		drop := p.blackhole || (p.lossRate > 0 && p.rng.Float64() < p.lossRate)
 		if !drop {
 			p.captured = append(p.captured, capturedDatagram{fromClient: fromClient, data: data})
 		}
@@ -88,13 +86,6 @@ func (p *udpProxy) setLoss(rate float64) {
 func (p *udpProxy) setBlackhole(on bool) {
 	p.mu.Lock()
 	p.blackhole = on
-	p.mu.Unlock()
-}
-
-// setDrop installs a drop decision consulted for every datagram.
-func (p *udpProxy) setDrop(fn func(fromClient bool, b []byte) bool) {
-	p.mu.Lock()
-	p.dropFn = fn
 	p.mu.Unlock()
 }
 
