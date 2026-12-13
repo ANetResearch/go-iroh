@@ -95,3 +95,34 @@ func TestQNTPeerReflexiveBounds(t *testing.T) {
 		t.Fatal("a probe queued for port 0")
 	}
 }
+
+// A peer-reflexive source shares its address with a candidate the peer advertised: the relay route
+// (a mapped address the peer validates when our packets arrive that way) and any other address are
+// never probed, so a challenge over the relay cannot move a client off its direct path onto the
+// relay (TestRelayToDirectSurvivesIdle in package iroh).
+func TestQNTPeerReflexiveOnlyFromTheAdvertisedHost(t *testing.T) {
+	c := newNegotiatedQNTConn(8, 16)
+	c.perspective = protocol.PerspectiveClient
+	if err := c.AddNATTraversalAddress(netip.MustParseAddrPort("192.0.2.1:1234")); err != nil {
+		t.Fatal(err)
+	}
+	advertised := netip.MustParseAddrPort("198.51.100.2:2645")
+	if err := c.addRemoteNATTraversalAddressFrame(&wire.AddAddressFrame{SeqNo: 1, Addr: advertised.Addr(), Port: advertised.Port()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.InitiateNATTraversalRound(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range []string{
+		"[fd15:70a:510b:1::3]:12345", // the relay route as the endpoint maps it
+		"[fd15:70a:510b:3::1]:12345", // a custom transport's route
+		"203.0.113.9:40001",          // another host
+	} {
+		if c.qntNotePeerReflexive(netip.MustParseAddrPort(src)) {
+			t.Fatalf("a probe queued for %s", src)
+		}
+	}
+	if !c.qntNotePeerReflexive(netip.MustParseAddrPort("[::ffff:198.51.100.2]:40001")) {
+		t.Fatal("no probe queued for the advertised host under another port")
+	}
+}

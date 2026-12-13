@@ -787,6 +787,14 @@ func (c *Conn) qntKnownCandidate(source netip.AddrPort) bool {
 // one of its rounds is under way, NAT traversal is not held, and the round
 // has room under the remote address limit. The probe goes through the same
 // path filter as every other probe (qntNextProbeFrame).
+//
+// The source must share its address with a candidate the peer advertised: a
+// symmetric NAT gives the peer one external address and a new port per
+// destination (address pooling "paired", RFC 4787 REQ-2). Nothing else is
+// probed. In particular the relay route, which reaches this layer as a mapped
+// address: the peer validates it when packets of ours arrive that way, and a
+// probe of it that validated moved the connection off its direct path onto
+// the relay.
 func (c *Conn) qntNotePeerReflexive(source netip.AddrPort) bool {
 	source = canonicalNATTraversalAddr(source)
 	if !validQNTProbeAddr(source) || c.perspective != protocol.PerspectiveClient || !c.qntAPINegotiated() {
@@ -797,6 +805,16 @@ func (c *Conn) qntNotePeerReflexive(source netip.AddrPort) bool {
 	defer st.mu.Unlock()
 	if st.round == 0 || c.qntHeldLocked(st) || qntHasProbeLocked(st, source) ||
 		qntProbeCountLocked(st) >= int(c.qntRemoteAddressLimit()) {
+		return false
+	}
+	advertised := false
+	for _, addr := range st.remote.addresses() {
+		if canonicalNATTraversalAddr(addr).Addr() == source.Addr() {
+			advertised = true
+			break
+		}
+	}
+	if !advertised {
 		return false
 	}
 	if c.multipathOut != nil {
