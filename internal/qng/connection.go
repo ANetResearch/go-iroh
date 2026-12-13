@@ -238,6 +238,12 @@ type Conn struct {
 	// emitted frame, mirroring next_observed_addr_seq_no (mod.rs:238,6196-6197).
 	// Run goroutine only.
 	nextObservedAddrSeqNo uint64
+	// observedAddrsReported holds, per path, the peer source address this
+	// endpoint last reported in an OBSERVED_ADDRESS frame, so that a report is
+	// sent when a path's source address changes instead of once per received
+	// packet (see maybeQueueObservedAddr). Bounded by maxObservedAddrsReported.
+	// Run goroutine only.
+	observedAddrsReported map[protocol.PathID]netip.AddrPort
 	// observedAddr holds the most recent reflexive address the peer reported to
 	// us via OBSERVED_ADDRESS, kept under observedAddrMu so a QAD client
 	// (netreport) can read it from another goroutine. observedAddrSeqNo records
@@ -1590,7 +1596,7 @@ func (c *Conn) handleShortHeaderPacket(
 	// back to the peer so it learns its reflexive address. This is a no-op
 	// unless address discovery was negotiated to report, so it is inert (and
 	// byte-identical) on a connection that did not negotiate QAD.
-	c.maybeQueueObservedAddr(p.remoteAddr)
+	c.maybeQueueObservedAddr(pid, p.remoteAddr)
 
 	// QNT probes are PATH_CHALLENGE packets sent to advertised candidate
 	// addresses. Answer here so the peer can match the PATH_RESPONSE to its QNT
@@ -3534,14 +3540,34 @@ func (c *Conn) handleObservedAddrFrame(frame *wire.ObservedAddrFrame) error {
 	return nil
 }
 
+// maxObservedAddrsReported bounds Conn.observedAddrsReported. It holds one
+// entry per path that has received a packet; multipath path IDs are not
+// reused, so a long-lived connection that keeps opening paths reaches the
+// bound. The map is then cleared, which costs at most one further report per
+// path.
+const maxObservedAddrsReported = 8
+
 // maybeQueueObservedAddr queues an OBSERVED_ADDRESS frame reporting remote (the
-// source address of a packet just received from the peer) when address
-// discovery permits this endpoint to report. The sequence number increments per
-// emitted frame, mirroring the send-side logic (mod.rs:6189-6198). remote must
-// be a *net.UDPAddr; any other address type (e.g. a relay's virtual address) is
+// source address of a packet just received from the peer on path) when address
+// discovery permits this endpoint to report and remote differs from the address
+// last reported for that path. The sequence number increments per emitted
+// frame, mirroring the send-side logic (mod.rs:6189-6198). remote must be a
+// *net.UDPAddr; any other address type (e.g. a relay's virtual address) is
 // skipped, as only UDP source addresses are meaningful reflexive addresses.
+//
+// Reporting on a change of a path's source address matches noq, which reports
+// when address discovery is negotiated, on a new path and on migration, not
+// per packet (mod.rs:1013,5856,6819). An address that returns (A, then B, then
+// A again after a NAT rebinding) is reported again, so the peer's
+// highest-sequence report always names its current address. Reporting per
+// packet would make every acknowledgement of a report elicit the next one:
+// OBSERVED_ADDRESS is ack-eliciting, so an otherwise idle connection would
+// exchange packets without end (about 40 per second each way at the default
+// ACK delay). Keying by path keeps two paths with different addresses from
+// alternating reports in the same way. A lost report is retransmitted like any
+// other control frame.
 // Run goroutine only.
-func (c *Conn) maybeQueueObservedAddr(remote net.Addr) {
+func (c *Conn) maybeQueueObservedAddr(path protocol.PathID, remote net.Addr) {
 	if !c.reportsObservedAddr() {
 		return
 	}
@@ -3553,9 +3579,19 @@ func (c *Conn) maybeQueueObservedAddr(remote net.Addr) {
 	if !ap.IsValid() {
 		return
 	}
+	ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	if last, ok := c.observedAddrsReported[path]; ok && last == ap {
+		return
+	}
+	if c.observedAddrsReported == nil {
+		c.observedAddrsReported = make(map[protocol.PathID]netip.AddrPort, 1)
+	} else if _, ok := c.observedAddrsReported[path]; !ok && len(c.observedAddrsReported) >= maxObservedAddrsReported {
+		clear(c.observedAddrsReported)
+	}
+	c.observedAddrsReported[path] = ap
 	c.queueControlFrame(&wire.ObservedAddrFrame{
 		SeqNo: c.nextObservedAddrSeqNo,
-		Addr:  ap.Addr().Unmap(),
+		Addr:  ap.Addr(),
 		Port:  ap.Port(),
 	})
 	c.nextObservedAddrSeqNo++
