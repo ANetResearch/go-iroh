@@ -86,7 +86,7 @@ of section 4.1 of the specification.
 | F5 | none | per-connection NAT-traversal candidates (predicted ports) | work package P2c |
 | F6 | `ffe6ba3` | `iroh.WithoutSessionResumption`: no session tickets and no 0-RTT | generic |
 | F7 | `95ace7e`, `7704063`, `3965652` | `iroh.WithSNIKnock`: SNI knock bound to the client's key share, Appendix A vector, replay refusal | ANet-specific |
-| F8 | `57f35ee`, `67ee218`, `a983c29` | `relayserver`: `Disconnect`, unsolicited-traffic limit per endpoint, per-destination inbound cap, bounded state | generic; on by default in the fork |
+| F8 | `57f35ee`, `67ee218`, `a983c29` | `relayserver`: `Disconnect`, unsolicited-traffic limit per endpoint, per-destination inbound cap, bounded state; `WithAccessExpiry` (access enforced at each frame; branch `wp/h3-qad`) | generic; on by default in the fork |
 | F9 | `a6aeebf` | `iroh.WithRelayDialContext`: one dial hook for the relay client and the net report | generic |
 | F10 | `537ac8b`, `b8ff720` | `iroh.WithRetireRelayPathAfter`; route failover after 3 PTOs or 3 s without an acknowledgement | generic |
 
@@ -141,7 +141,8 @@ ANet's peer link binds every endpoint with:
 - `WithRetireRelayPathAfter(30 * time.Second)`;
 - an `AfterHandshake` hook that applies `AdmittedConn` to the authenticated endpoint ID.
 
-ANetHub runs the relay server with the default F8 controls (32 unsolicited datagrams per 10 s
-toward a destination, 8 MiB/s inbound per destination), calls `Server.Disconnect` on ban,
-withdrawal and expiry, and serves QAD with `qad.Listen` on UDP 7842 using the relay's
+ANetHub runs the relay server with the F8 controls (32 unsolicited datagrams per 10 s toward a
+destination; an inbound cap of 16 MiB/s per destination, chosen by work package H3), decides access
+with `WithAccessExpiry` (the end of each endpoint's admission, enforced at each frame), calls
+`Server.Disconnect` on ban, withdrawal and expiry, and serves QAD with `qad.Listen` on UDP 7842 using the relay's
 certificate.

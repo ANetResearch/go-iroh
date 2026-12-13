@@ -167,12 +167,15 @@ type Server struct {
 	maxQueuedBytes       int64
 	pendingAuth          chan struct{}
 	accessControl        func(ctx context.Context, id key.EndpointID) error
-	minProtocolVersion   relay.ProtocolVersion
-	relayURLs            atomic.Pointer[relayproto.RelayURLs]
-	maxClients           int
-	unsolicitedLimit     int
-	unsolicitedWindow    time.Duration
-	inboundRate          int64
+	// accessExpiry, when set, decides access in place of accessControl and
+	// also says until when it holds (WithAccessExpiry).
+	accessExpiry       func(ctx context.Context, id key.EndpointID) (time.Time, error)
+	minProtocolVersion relay.ProtocolVersion
+	relayURLs          atomic.Pointer[relayproto.RelayURLs]
+	maxClients         int
+	unsolicitedLimit   int
+	unsolicitedWindow  time.Duration
+	inboundRate        int64
 	// retention is max(stateRetention, unsolicitedWindow); maxRetained is
 	// max(minRetained, maxClients); retainedBudget is maxRetainedEntries. All
 	// are set once options have applied.
@@ -212,6 +215,7 @@ type relayMetrics struct {
 	clientsDenied       atomic.Uint64
 	clientsRefusedFull  atomic.Uint64
 	clientsDisconnected atomic.Uint64
+	clientsExpired      atomic.Uint64
 	pings               atomic.Uint64
 	datagramsForwarded  atomic.Uint64
 	datagramsDropped    atomic.Uint64
@@ -233,6 +237,25 @@ func WithClientRate(bytesPerSecond int64) Option {
 // denies the connection with a ServerDeniesAuth frame.
 func WithAccessControl(fn func(ctx context.Context, id key.EndpointID) error) Option {
 	return func(s *Server) { s.accessControl = fn }
+}
+
+// WithAccessExpiry sets, in place of [WithAccessControl], a callback invoked
+// after authentication that decides whether an endpoint may connect and until
+// when that holds: a zero time means no end. Returning a non-nil error denies
+// the connection with a ServerDeniesAuth frame.
+//
+// Access is also enforced at the time of each datagram, not only at the
+// handshake: once the time a session's access holds until has passed, the
+// relay asks fn again before it forwards the next datagram the session
+// sends, or the next one addressed to it, and before it answers its next
+// ping. When fn refuses, or answers with a time that has passed, the frame
+// is dropped and the session ends (clients_expired); otherwise the session
+// continues until the new time. A session whose access has ended therefore
+// neither sends nor receives another datagram, even before the caller ends
+// it with [Server.Disconnect]. fn must be safe for concurrent use and fast:
+// it runs on the relay's read loops, once per session and end of access.
+func WithAccessExpiry(fn func(ctx context.Context, id key.EndpointID) (time.Time, error)) Option {
+	return func(s *Server) { s.accessExpiry = fn }
 }
 
 // WithRelayURLs configures the canonical relay URLs accepted for protocol v3
@@ -394,6 +417,7 @@ func (s *Server) Snapshot() metrics.Snapshot {
 		"clients_denied":                s.metrics.clientsDenied.Load(),
 		"clients_refused_full":          s.metrics.clientsRefusedFull.Load(),
 		"clients_disconnected":          s.metrics.clientsDisconnected.Load(),
+		"clients_expired":               s.metrics.clientsExpired.Load(),
 		"pings":                         s.metrics.pings.Load(),
 		"datagrams_forwarded":           s.metrics.datagramsForwarded.Load(),
 		"datagrams_dropped":             s.metrics.datagramsDropped.Load(),
@@ -512,6 +536,10 @@ type session struct {
 	// inbound is the per-destination inbound cap, shared by every source that
 	// sends to this session; nil when the cap is off.
 	inbound *rateLimiter
+
+	// accessUntil is when the session's access ends, in Unix nanoseconds; 0
+	// means no end (WithAccessExpiry).
+	accessUntil atomic.Int64
 }
 
 // peerState is the unsolicited-traffic state of one endpoint ID. It belongs to
@@ -625,7 +653,8 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	epoch := s.disconnectEpoch.Load()
-	if !s.allowed(authCtx, conn, id) {
+	until, ok := s.allowed(authCtx, conn, id)
+	if !ok {
 		authCancel()
 		return
 	}
@@ -644,6 +673,7 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 	if s.inboundRate > 0 {
 		sess.inbound = newRateLimiter(s.inboundRate, max(s.inboundRate/8, maxFrameSize))
 	}
+	sess.setAccessUntil(until)
 	old, ok := s.register(sess)
 	if !ok {
 		s.metrics.clientsRefusedFull.Add(1)
@@ -661,9 +691,13 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 	// A Disconnect since the access check may have been meant for this
 	// endpoint and found no session to end: check again now that the session
 	// is registered, where any later Disconnect finds it.
-	if s.disconnectEpoch.Load() != epoch && !s.allowed(authCtx, conn, id) {
-		authCancel()
-		return
+	if s.disconnectEpoch.Load() != epoch {
+		until, ok := s.allowed(authCtx, conn, id)
+		if !ok {
+			authCancel()
+			return
+		}
+		sess.setAccessUntil(until)
 	}
 	s.metrics.clientsAccepted.Add(1)
 
@@ -708,17 +742,60 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 }
 
 // allowed runs the access control, if any, and denies the handshake when it
-// refuses id.
-func (s *Server) allowed(ctx context.Context, conn *websocket.Conn, id key.EndpointID) bool {
-	if s.accessControl == nil {
-		return true
+// refuses id. until is when the access ends (zero: no end; WithAccessExpiry).
+func (s *Server) allowed(ctx context.Context, conn *websocket.Conn, id key.EndpointID) (until time.Time, ok bool) {
+	var err error
+	switch {
+	case s.accessExpiry != nil:
+		until, err = s.accessExpiry(ctx, id)
+		if err == nil && !until.IsZero() && !time.Now().Before(until) {
+			err = errAccessEnded
+		}
+	case s.accessControl != nil:
+		err = s.accessControl(ctx, id)
 	}
-	if err := s.accessControl(ctx, id); err != nil {
+	if err != nil {
 		s.metrics.clientsDenied.Add(1)
 		deny(ctx, conn, "not allowed")
-		return false
+		return time.Time{}, false
 	}
-	return true
+	return until, true
+}
+
+// errAccessEnded is an access decision whose end has already passed.
+var errAccessEnded = errors.New("relayserver: access has ended")
+
+// setAccessUntil records when the session's access ends (zero: no end).
+func (s *session) setAccessUntil(until time.Time) {
+	if until.IsZero() {
+		s.accessUntil.Store(0)
+		return
+	}
+	s.accessUntil.Store(max(until.UnixNano(), 1))
+}
+
+// accessCurrent reports whether sess may still send and receive at now
+// (WithAccessExpiry). Once its access has ended it asks the access decision
+// again: a refusal, or an end that has passed, ends the session.
+func (s *Server) accessCurrent(sess *session, now time.Time) bool {
+	u := sess.accessUntil.Load()
+	if u == 0 || now.UnixNano() < u || s.accessExpiry == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), s.establishTimeout)
+	until, err := s.accessExpiry(ctx, sess.id)
+	cancel()
+	if err == nil && (until.IsZero() || now.Before(until)) {
+		sess.setAccessUntil(until)
+		return true
+	}
+	// Only the first caller to see the end counts it; every caller ends the
+	// session, which is idempotent.
+	if sess.accessUntil.CompareAndSwap(u, -1) {
+		s.metrics.clientsExpired.Add(1)
+	}
+	sess.end()
+	return false
 }
 
 func (s *Server) offeredProtocolVersions(relayURLs *relayproto.RelayURLs) []relayproto.ProtocolVersion {
@@ -855,10 +932,17 @@ func writeLoop(ctx context.Context, conn *websocket.Conn, sess *session, timeout
 }
 
 func (s *Server) handleClientMsg(src *session, msg relayproto.ClientToRelayMsg) {
+	now := time.Now()
+	if !s.accessCurrent(src, now) {
+		if msg.Type != relayproto.FramePing {
+			s.metrics.datagramsDropped.Add(1)
+		}
+		return
+	}
 	switch msg.Type {
 	case relayproto.FrameClientToRelayDatagram, relayproto.FrameClientToRelayDatagramBat:
 		dst := s.lookup(msg.DstEndpointID)
-		if dst == nil {
+		if dst == nil || !s.accessCurrent(dst, now) {
 			// The destination is not connected here, so there is nowhere to put
 			// this datagram. Count it: to the sender an unrouted datagram and a
 			// dropped one are indistinguishable, and only the counter separates
