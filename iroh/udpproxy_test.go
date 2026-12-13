@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
+	"time"
 )
 
 // udpProxy relays UDP datagrams between one client and a target, records them,
@@ -20,6 +21,10 @@ type udpProxy struct {
 	captured  []capturedDatagram
 	lossRate  float64
 	blackhole bool
+	// holeAfter counts down the client bytes still forwarded before the
+	// proxy black-holes itself (0: off); holedAt is when it did.
+	holeAfter int
+	holedAt   time.Time
 	rng       *rand.Rand
 }
 
@@ -63,6 +68,11 @@ func (p *udpProxy) run() {
 		if !fromClient {
 			dst = p.client
 		}
+		if fromClient && !p.blackhole && p.holeAfter > 0 {
+			if p.holeAfter -= n; p.holeAfter <= 0 {
+				p.blackhole, p.holedAt = true, time.Now()
+			}
+		}
 		drop := p.blackhole || (p.lossRate > 0 && p.rng.Float64() < p.lossRate)
 		if !drop {
 			p.captured = append(p.captured, capturedDatagram{fromClient: fromClient, data: data})
@@ -80,6 +90,22 @@ func (p *udpProxy) setLoss(rate float64) {
 	p.mu.Lock()
 	p.lossRate = rate
 	p.mu.Unlock()
+}
+
+// blackholeAfter black-holes the proxy once it has forwarded n more bytes
+// from the client, so a transfer is cut while it is certainly in flight,
+// however fast the host moves it.
+func (p *udpProxy) blackholeAfter(n int) {
+	p.mu.Lock()
+	p.holeAfter, p.holedAt = n, time.Time{}
+	p.mu.Unlock()
+}
+
+// holed reports when blackholeAfter took effect (zero: not yet).
+func (p *udpProxy) holed() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.holedAt
 }
 
 // setBlackhole drops every datagram while on.

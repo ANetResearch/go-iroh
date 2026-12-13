@@ -135,7 +135,11 @@ func TestRelayPathRetirement(t *testing.T) {
 	}
 	waitUntil(t, 3*time.Second, "retirement counted", func() bool { return p.client.Metrics().RelayPathsRetired >= 1 })
 
-	// A delivery in flight: 1 MiB echoed back through the server.
+	// A delivery in flight: 1 MiB echoed back through the server. The proxy
+	// black-holes the direct route itself after 128 KiB of it, so the cut
+	// falls mid-transfer on any host (a fast host finished the whole
+	// transfer before a polling wait saw it under way).
+	p.proxy.blackholeAfter(128 << 10)
 	payload := make([]byte, 1<<20)
 	rand.Read(payload)
 	s, err := p.conn.OpenStreamSync(ctx)
@@ -159,12 +163,6 @@ func TestRelayPathRetirement(t *testing.T) {
 			done <- err
 		}
 	}()
-	waitUntil(t, 10*time.Second, "transfer under way", func() bool {
-		st := p.conn.Stats()
-		return st.BytesReceived > 128<<10
-	})
-	p.proxy.setBlackhole(true)
-	holed := time.Now()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -172,6 +170,10 @@ func TestRelayPathRetirement(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("delivery did not complete within 15 s of the black-holing")
+	}
+	holed := p.proxy.holed()
+	if holed.IsZero() {
+		t.Fatal("the direct route was not black-holed during the transfer")
 	}
 	took := time.Since(holed)
 	if !bytes.Equal(got.Bytes(), payload) {
