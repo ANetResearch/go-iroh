@@ -98,6 +98,7 @@ Fixes and supporting commits:
 | `65735e6` | `qng`: keep an idle connection on its migrated direct route | generic, upstream fix |
 | `4823383`, `a72fefb` | `qng`: send an OBSERVED_ADDRESS report when a path's source address changes, not once per packet (`fd31538` on `wp/endpoint` is the cherry-pick of `4823383`) | generic, upstream fix |
 | `0985e2a` | `qng`: remove an unused field left by F3 | follows F3 |
+| (this commit) | `qng`: a QNT client probes the source of a peer's probe that is no candidate (peer-reflexive, for a peer behind a symmetric NAT) | generic, upstream fix |
 | `0ea1be2` | `iroh`: tests for key update, network change and multi-homed churn (R8, R10, R3) | tests only |
 | `aa54d5c`, `915cea1`, `022bb47` | `relayserver/internal/relayload`: relay and QAD load tool and its 10,000-client results | test tool |
 | `02abe03` | `qad`, `relayserver`: endpoint-level QAD test, `Disconnect` example | tests only |

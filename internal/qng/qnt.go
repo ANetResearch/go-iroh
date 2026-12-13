@@ -759,7 +759,59 @@ func (c *Conn) qntKnownCandidate(source netip.AddrPort) bool {
 			return true
 		}
 	}
+	// A route already opened from a validated probe stays a candidate: the
+	// client's own probe of it (qntNotePeerReflexive) must be answered.
+	if c.multipathOut != nil {
+		for _, path := range c.multipathOut.paths {
+			if path.qntRoute == source {
+				return true
+			}
+		}
+	}
 	return false
+}
+
+// qntNotePeerReflexive queues a probe to source, the address from which the
+// peer's QNT probe (a PATH_CHALLENGE on a new 4-tuple) arrived, when source
+// is no candidate yet, and reports whether it did. A peer behind an
+// endpoint-dependent (symmetric) NAT reaches this client from a mapping it
+// could not advertise: its ADD_ADDRESS names the mapping its NAT chose for
+// another destination, so the client's probes to it fail. The peer's own
+// probe to our REACH_OUT address opened a mapping for exactly that address,
+// so our probe back to source passes the peer's NAT; once its PATH_RESPONSE
+// matches, source is a validated candidate like any other and the client
+// migrates onto it (processQNTValidatedPathOpen). This is the peer-reflexive
+// candidate of ICE (RFC 8445 §7.3.1.3).
+//
+// Only the client does this, since only the client migrates, and only while
+// one of its rounds is under way, NAT traversal is not held, and the round
+// has room under the remote address limit. The probe goes through the same
+// path filter as every other probe (qntNextProbeFrame).
+func (c *Conn) qntNotePeerReflexive(source netip.AddrPort) bool {
+	source = canonicalNATTraversalAddr(source)
+	if !validQNTProbeAddr(source) || c.perspective != protocol.PerspectiveClient || !c.qntAPINegotiated() {
+		return false
+	}
+	st := c.qntLocalState()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.round == 0 || c.qntHeldLocked(st) || qntHasProbeLocked(st, source) ||
+		qntProbeCountLocked(st) >= int(c.qntRemoteAddressLimit()) {
+		return false
+	}
+	if c.multipathOut != nil {
+		for _, path := range c.multipathOut.paths {
+			if path.qntRoute == source {
+				return false
+			}
+		}
+	}
+	st.pendingProbes = append(st.pendingProbes, source)
+	if st.probeAttempts == nil {
+		st.probeAttempts = make(map[netip.AddrPort]uint8)
+	}
+	st.probeAttempts[source] = qntMaxProbeAttempts - 1
+	return true
 }
 
 func qntProbeCountLocked(st *qntLocalState) int {
